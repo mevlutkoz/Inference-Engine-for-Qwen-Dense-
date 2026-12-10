@@ -8,7 +8,15 @@ readme = "CLAUDE.md"
 requires-python = ">=3.12,<3.13"
 # Runtime dependencies are added here as each one is installed and verified on sm_120.
 # Exact versions live in requirements.lock.
-dependencies = []
+dependencies = [
+    # PyPI default wheel = CUDA 13.2 runtime, same as the driver's max CUDA version.
+    "torch==2.15.0",
+    # Comes with torch; listed because we write our own Triton kernels.
+    "triton==3.9.0",
+]
+
+[dependency-groups]
+dev = ["pytest==9.2.0"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

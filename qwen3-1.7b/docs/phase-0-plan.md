@@ -1,6 +1,6 @@
 # Phase 0 plan: environment, measurements and baseline
 
-Status: **draft, waiting for user approval** (2026-12-10)
+Status: **approved by the user** (2026-12-10)
 
 ## 1. What will we do in this phase?
 
