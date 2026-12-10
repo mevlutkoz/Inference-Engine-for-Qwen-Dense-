@@ -1,0 +1,32 @@
+# Glossary
+
+Every term is added the first time it is used. Turkish explanations are for the user.
+
+| Term | Definition | Türkçe açıklama | Phase |
+|---|---|---|---|
+| Inference engine | Software that runs a trained model to produce outputs (here: generate text). | Eğitilmiş modeli çalıştırıp metin üreten yazılım. | 0 |
+| Prefill | Processing all prompt tokens in one parallel forward pass, producing the first output token and the KV cache. | Prompt'un tüm token'larının tek seferde, paralel işlendiği aşama. | 0 |
+| Decode | Generating the answer one token at a time; each step reads all weights once. | Cevabın token token üretildiği aşama. | 0 |
+| KV cache | Stored keys and values of all previous tokens, so they are not recomputed at every decode step. | Önceki token'ların K ve V'lerinin saklandığı bellek; her adımda yeniden hesaplanmaz. | 0 |
+| Paged KV cache | KV cache split into fixed-size pages from a shared pool; each request has a list of (possibly scattered) pages. | KV cache'in sabit boyutlu sayfalara bölünmesi; otoparktaki park yerleri gibi, istek sırasız sayfalar alabilir. | 0 |
+| Kernel | A function that runs on the GPU, executed by many threads in parallel. | GPU'da çalışan tek bir fonksiyon. | 0 |
+| Triton | A Python-like language and compiler for writing GPU kernels at the level of blocks instead of single threads. | GPU kernel'larını Python'a benzer bir dille, blok seviyesinde yazmayı sağlayan derleyici. | 0 |
+| Program (Triton) | One instance of a Triton kernel that processes one block of data (similar to a CUDA thread block). | Bir veri bloğunu işleyen kernel örneği. | 0 |
+| Mask (Triton) | A boolean vector that disables out-of-range loads/stores in the last, partial block. | Son bloktaki dizi sınırı dışındaki okuma/yazmaları kapatan bayrak vektörü. | 0 |
+| JIT compilation | Compiling code at first use (just in time) instead of ahead of time; results are cached on disk. | Kodun ilk kullanımda derlenmesi; sonuç diske kaydedilir. | 0 |
+| Linker / link step | Combining compiled object files and libraries into one binary; needs library files by exact name (e.g. `libcudart.so`). | Derlenmiş parçaları ve kütüphaneleri tek dosyada birleştirme adımı. | 0 |
+| Attention | Each token computes similarity scores (Q·K) with previous tokens, turns them into weights (softmax), and averages their values (V). | Her token'ın önceki token'lara ne kadar "bakacağını" hesaplayıp onların bilgisinin ağırlıklı ortalamasını alması. | 0 |
+| GQA (grouped-query attention) | Fewer KV heads than query heads; each KV head is shared by a group of query heads (Qwen3-1.7B: 16 Q, 8 KV). | Birden çok query head'in aynı KV head'ini paylaşması; KV cache'i küçültür. | 0 |
+| tie_word_embeddings | The input embedding matrix and the output LM head are the same matrix. | Giriş embedding'i ile çıkış lm_head'in aynı matris olması. | 0 |
+| Memory bandwidth | Bytes per second the GPU can move between VRAM and its compute units. | GPU'nun VRAM'den saniyede okuyup yazabildiği bayt miktarı. | 0 |
+| L2 cache | A small, fast on-chip memory (32 MB here) in front of VRAM; benchmarks must use data much larger than it. | VRAM'in önündeki küçük, hızlı ara bellek. | 0 |
+| Memory-bound | Speed limited by how fast data can be read, not by arithmetic (bs=1 decode). | Hızı hesaplamanın değil bellek okumanın sınırladığı durum. | 0 |
+| Compute-bound | Speed limited by arithmetic throughput (FLOP/s), e.g. long prefill or large batches. | Hızı hesaplama gücünün sınırladığı durum. | 0 |
+| Roofline | The performance ceiling set by hardware limits; for bs=1 decode: bandwidth / bytes read per token. | Donanımın izin verdiği en yüksek hız sınırı. | 0 |
+| TTFT (time to first token) | Time from request to the first generated token (≈ prefill time). | İlk token'ın gelme süresi. | 0 |
+| TPOT (time per output token) | Average time per generated token during decode. Decode tok/s = 1000 / TPOT(ms). | Decode sırasında token başına geçen süre. | 0 |
+| CUDA event | A GPU-side timestamp recorded in the command stream; used for accurate GPU timing. | GPU'nun kendi zaman damgası; asenkron çalışmada doğru süre ölçümü için. | 0 |
+| CPU overhead (launch overhead) | Time the GPU sits idle while Python/CPU prepares and launches the next kernel. | GPU'nun, CPU'nun bir sonraki kernel'ı göndermesini beklerken boş geçirdiği süre. | 0 |
+| CUDA Graph | A recorded sequence of GPU kernels replayed with one launch, removing per-kernel CPU overhead. | Kernel dizisini kaydedip tek komutla yeniden oynatma; CPU yükünü kaldırır. | 0 |
+| torch.compile | PyTorch's compiler: fuses operations into fewer kernels and can use CUDA Graphs. Recompiles when input shapes change. | PyTorch derleyicisi; işlemleri birleştirir, şekil değişirse yeniden derler. | 0 |
+| Static KV cache | A KV cache preallocated at a fixed maximum size, giving fixed tensor shapes (needed for compile/CUDA Graphs). | Baştan sabit boyutta ayrılan KV cache. | 0 |
