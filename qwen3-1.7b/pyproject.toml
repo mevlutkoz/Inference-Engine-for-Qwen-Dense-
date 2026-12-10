@@ -21,6 +21,9 @@ dependencies = [
     "nvidia-cuda-nvcc==13.2.86",
     "nvidia-nvvm==13.2.86",
     "nvidia-cuda-crt==13.2.86",
+    # Correctness reference (phase 1+) and HF baseline (phase 0). Brings
+    # huggingface-hub (the `hf` download CLI), tokenizers and safetensors.
+    "transformers==5.27.0",
 ]
 
 [dependency-groups]
