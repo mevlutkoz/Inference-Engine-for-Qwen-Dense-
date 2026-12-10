@@ -1,0 +1,43 @@
+{
+  "model": "Qwen3-1.7B",
+  "mode": "default",
+  "prompt_tokens": 23,
+  "new_tokens": 128,
+  "reps": 5,
+  "load_s": 1.418528955997317,
+  "warmup_s": 5.555005588990753,
+  "ttft_ms": 15.138264003326185,
+  "ttft_all_ms": [
+    15.387599996756762,
+    15.439841998158954,
+    15.094332993612625,
+    15.095520997419953,
+    15.138264003326185
+  ],
+  "total_ms_all": [
+    1790.868511001463,
+    1862.0432870084187,
+    1847.3383920063497,
+    1850.3292389941635,
+    1788.8773849990685
+  ],
+  "tpot_ms": 14.426772661441131,
+  "decode_tok_s": 69.3155720594898,
+  "ceiling_tok_s": 107.26519987583907,
+  "pct_of_ceiling": 0.6462074572156069,
+  "weights_mem_gb": 3.4416896,
+  "peak_mem_gb": 3.49398016,
+  "env": {
+    "date": "2026-12-10T21:13:03",
+    "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "torch": "2.15.0+cu132",
+    "cuda_runtime": "13.2",
+    "power_profile": "balanced",
+    "driver": "595.99.02",
+    "gpu_power_limit_w": "78.52",
+    "gpu_temp_c": "48",
+    "sm_clock_mhz": "1417",
+    "mem_clock_mhz": "11001"
+  },
+  "answer": "The sky appears blue because of the way sunlight interacts with the Earth's atmosphere. When sunlight enters the atmosphere, it collides with molecules and small particles in the air, causing the light to scatter in all directions. Blue light, which has a shorter wavelength, is scattered more than other colors, making the sky appear blue. This scattering effect is called Rayleigh scattering."
+}
