@@ -1,0 +1,33 @@
+# --- Large or machine-specific files: never commit ---
+
+# Model weights live inside each engine folder (several GB each).
+models/
+
+# Per-engine virtual environments (rebuilt from requirements.lock).
+.venv/
+
+# --- Python caches ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# --- Profiler dumps (Nsight Systems / Nsight Compute), can be hundreds of MB ---
+*.nsys-rep
+*.qdrep
+*.qdstrm
+*.ncu-rep
+*.sqlite
+profiles/
+
+# --- Kernel compile caches (Triton / FlashInfer JIT), if redirected into the repo ---
+.cache/
+.triton/
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+.DS_Store

@@ -1,0 +1,16 @@
+[project]
+name = "qengine"
+version = "0.0.1"
+description = "A from-scratch LLM inference engine for the Qwen3 dense family (learning project)."
+readme = "CLAUDE.md"
+# Pinned to 3.12: the shared rules require it, and it is the version best covered
+# by prebuilt CUDA wheels (torch, triton, flashinfer).
+requires-python = ">=3.12,<3.13"
+# Runtime dependencies are added here as each one is installed and verified on sm_120.
+# Exact versions live in requirements.lock.
+dependencies = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Lets tests `import qengine` from the project root without installing the package.
+pythonpath = ["."]
