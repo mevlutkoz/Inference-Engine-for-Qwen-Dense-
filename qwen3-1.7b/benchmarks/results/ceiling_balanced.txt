@@ -1,0 +1,24 @@
+measured read bandwidth: 370.2 GB/s (bandwidth_balanced.json)
+
+== Qwen3-0.6B
+  files on disk           1.503 GB  (lm_head stored as a 2nd copy)
+  layers + norms          0.881 GB
+  lm_head (tied embed)    0.311 GB
+  embedding: 1 row          2.0 KB
+  = weights read/token    1.192 GB
+  KV cache per context token: 112 KiB
+  context     0:  1.192 GB/token -> ceiling  310.5 tok/s ( 3.22 ms/token)
+  context  1024:  1.310 GB/token -> ceiling  282.7 tok/s ( 3.54 ms/token)
+  context  4096:  1.662 GB/token -> ceiling  222.8 tok/s ( 4.49 ms/token)
+
+== Qwen3-1.7B
+  files on disk           4.063 GB  (lm_head stored as a 2nd copy)
+  layers + norms          2.819 GB
+  lm_head (tied embed)    0.622 GB
+  embedding: 1 row          4.1 KB
+  = weights read/token    3.441 GB
+  KV cache per context token: 112 KiB
+  context     0:  3.441 GB/token -> ceiling  107.6 tok/s ( 9.30 ms/token)
+  context  1024:  3.559 GB/token -> ceiling  104.0 tok/s ( 9.61 ms/token)
+  context  4096:  3.911 GB/token -> ceiling   94.7 tok/s (10.56 ms/token)
+
