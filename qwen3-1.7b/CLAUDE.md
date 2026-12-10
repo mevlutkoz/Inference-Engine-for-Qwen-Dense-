@@ -113,7 +113,7 @@ Each phase lists a goal, the minimum scope, and the success criteria. Expand the
 
 ### Phase 2: Single-user speed
 
-**Goal:** Batch-size-1 decode speed above **85% of the theoretical ceiling** computed in phase 0.
+**Goal:** Batch-size-1 decode speed above **90% of the theoretical ceiling** computed in phase 0. (Raised from 85% after phase 0: HF static cache + torch.compile already reaches 85.7%.)
 
 **Scope (each item is its own sub-step, measured before and after):**
 1. **KV cache** (simple, contiguous first): split the prefill and decode paths. Show the speed difference.
@@ -124,7 +124,7 @@ Each phase lists a goal, the minimum scope, and the success criteria. Expand the
 6. **CUDA Graphs:** capture the decode step. **Show** why CPU overhead matters with an Nsight Systems profile (before/after timeline).
 7. **Profiling:** a per-kernel breakdown of one decode step with `nsys`. Show where the time goes in a table.
 
-**Success criteria:** Batch-size-1 decode ≥ 85% of the ceiling. Correctness tests still pass. The contribution of every optimization is recorded as a table in `docs/BENCHMARKS.md`.
+**Success criteria:** Batch-size-1 decode ≥ 90% of the ceiling. Correctness tests still pass. The contribution of every optimization is recorded as a table in `docs/BENCHMARKS.md`.
 
 ### Phase 3: Many requests (paged KV + scheduler)
 

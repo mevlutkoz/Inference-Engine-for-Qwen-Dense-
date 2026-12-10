@@ -137,8 +137,8 @@ uv run python benchmarks/hf_baseline.py --mode default
 
 ## Open questions / known limitations
 
-- **Phase 2 target.** The roadmap says ">= 85% of the ceiling", but HF compiled already reaches
-  85.7%. Proposal for the phase 2 plan: beat HF compiled (91.9 tok/s) and reach >= 90%.
+- **Phase 2 target (resolved 2026-12-10).** The roadmap said ">= 85% of the ceiling", but HF compiled
+  already reaches 85.7%. The user raised the phase 2 target to **>= 90%** (CLAUDE.md updated).
 - **Compiled TTFT is higher** (19.1 vs 15.1 ms). Hypothesis (not measured): prefill runs against
   the full-size static cache and is not graph-captured. Check with a profiler in phase 2.
 - **Greedy outputs can differ between eager and compiled HF** (seen in the demo on one prompt):
