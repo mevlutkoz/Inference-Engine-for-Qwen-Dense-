@@ -13,6 +13,14 @@ dependencies = [
     "torch==2.15.0",
     # Comes with torch; listed because we write our own Triton kernels.
     "triton==3.9.0",
+    # Attention kernels (paged KV, decode, sampling); JIT-compiles kernels with nvcc.
+    "flashinfer-python==0.7.7",
+    # A CUDA 13.2 toolkit inside the venv for FlashInfer JIT. All three pieces are
+    # pinned together: unpinned, nvvm/crt resolve to 13.5 while nvcc stays 13.2.
+    # 13.2 = torch's CUDA runtime = the driver's max CUDA version (system nvcc is 13.3).
+    "nvidia-cuda-nvcc==13.2.86",
+    "nvidia-nvvm==13.2.86",
+    "nvidia-cuda-crt==13.2.86",
 ]
 
 [dependency-groups]
