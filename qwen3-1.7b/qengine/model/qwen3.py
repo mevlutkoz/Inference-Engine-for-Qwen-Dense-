@@ -1,0 +1,182 @@
+"""Qwen3 dense decoder, plain PyTorch reference implementation (phase 1: no KV cache).
+
+Tensor layout: one sequence, tokens flattened, no batch dimension.
+    hidden states: [T, hidden_size]          (T = number of tokens)
+    q:             [T, num_heads, head_dim]
+    k, v:          [T, num_kv_heads, head_dim]
+The flat [T, ...] layout is what paged engines (vLLM, SGLang, FlashInfer) use, because a batch of
+sequences of different lengths is then just a longer T. Phase 3 builds on this.
+
+Parameter names equal the checkpoint names (model.layers.N.self_attn.q_proj.weight, ...), so the
+strict loader needs no renaming table.
+
+One decoder layer (pre-norm, two residual branches):
+
+    x ──┬─> RMSNorm ─> Attention ─> (+) ──┬─> RMSNorm ─> MLP ─> (+) ──> out
+        └──────────── residual ─────┘     └──────── residual ───┘
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from qengine.config import Qwen3Config
+from qengine.model.layers import LMHead, RMSNorm, RotaryEmbedding, SwiGLUMLP, VocabEmbedding, apply_rope
+from qengine.model.loader import LoadReport, load_weights
+
+
+def causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> torch.Tensor:
+    """softmax(q k^T * scale + causal_mask) v, written out step by step.
+
+    q: [T, Hq, D], k, v: [T, Hkv, D]  ->  out: [T, Hq, D]
+    """
+    T, num_heads, _ = q.shape
+    num_kv_heads = k.shape[1]
+    groups = num_heads // num_kv_heads
+
+    # GQA: query heads 0,1 use KV head 0; heads 2,3 use KV head 1; ...  repeat_interleave gives
+    # exactly that order (kv0, kv0, kv1, kv1, ...). `repeat` would give (kv0, kv1, ..., kv0, kv1)
+    # and silently pair query heads with the wrong keys. Phase 2 kernels do this without copies.
+    k = k.repeat_interleave(groups, dim=1)
+    v = v.repeat_interleave(groups, dim=1)
+
+    # Heads first, so each head is an independent [T, D] matrix problem: [H, T, D].
+    q, k, v = q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1)
+
+    # scores[h, i, j] = how much token i (query) looks at token j (key). Scaled by 1/sqrt(head_dim)
+    # (head_dim from config: 128, even on Qwen3-0.6B where hidden/heads = 64) so the softmax
+    # does not saturate as head_dim grows.
+    scores = torch.matmul(q, k.transpose(1, 2)) * scale  # [H, T, T]
+
+    # Causal mask: token i may only see tokens j <= i. Future positions get -inf, which the
+    # softmax turns into exactly 0 weight.
+    future = torch.ones(T, T, dtype=torch.bool, device=q.device).triu(diagonal=1)
+    scores = scores.masked_fill(future, float("-inf"))
+
+    # Softmax in fp32 (bf16 exp/sum loses precision on long rows), then back to model dtype,
+    # matching HF eager.
+    probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+    out = torch.matmul(probs, v)  # [H, T, D]
+    # transpose makes the tensor non-contiguous; callers use reshape (copies if needed), never view.
+    return out.transpose(0, 1)  # [T, H, D]
+
+
+class Qwen3Attention(nn.Module):
+    def __init__(self, cfg: Qwen3Config):
+        super().__init__()
+        self.num_heads = cfg.num_attention_heads
+        self.num_kv_heads = cfg.num_key_value_heads
+        self.head_dim = cfg.head_dim
+        # Written exactly like HF (head_dim ** -0.5): 1.0 / math.sqrt(128) differs from
+        # 128 ** -0.5 in the last bit of the Python float (...843 vs ...845).
+        self.scale = cfg.head_dim ** -0.5
+        h = cfg.hidden_size
+        self.q_proj = nn.Linear(h, cfg.q_size, bias=False)
+        self.k_proj = nn.Linear(h, cfg.kv_size, bias=False)
+        self.v_proj = nn.Linear(h, cfg.kv_size, bias=False)
+        self.o_proj = nn.Linear(cfg.q_size, h, bias=False)
+        # QK-Norm (new in Qwen3): an RMSNorm over each head's 128 numbers, with ONE [head_dim]
+        # weight shared by all heads. Keeps q.k from growing huge, which stabilizes training.
+        self.q_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps)
+        self.k_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps)
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        T = x.shape[0]
+        # Linear outputs are fresh, contiguous tensors, so view is safe here.
+        q = self.q_proj(x).view(T, self.num_heads, self.head_dim)
+        k = self.k_proj(x).view(T, self.num_kv_heads, self.head_dim)
+        v = self.v_proj(x).view(T, self.num_kv_heads, self.head_dim)
+
+        # Order matters: QK-Norm first, RoPE second (as in HF). Normalizing after RoPE would
+        # give different numbers.
+        q = apply_rope(self.q_norm(q), cos, sin)
+        k = apply_rope(self.k_norm(k), cos, sin)
+
+        out = causal_attention(q, k, v, self.scale)  # [T, Hq, D], non-contiguous
+        return self.o_proj(out.reshape(T, self.num_heads * self.head_dim))
+
+
+class Qwen3DecoderLayer(nn.Module):
+    def __init__(self, cfg: Qwen3Config):
+        super().__init__()
+        self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.self_attn = Qwen3Attention(cfg)
+        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.mlp = SwiGLUMLP(cfg.hidden_size, cfg.intermediate_size)
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        # The residual stream stays in the model dtype (bf16), like HF: each branch adds its
+        # result to the running sum. (Some engines keep it in fp32; that would not match HF.)
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin)
+        x = x + self.mlp(self.post_attention_layernorm(x))
+        return x
+
+
+class Qwen3Model(nn.Module):
+    def __init__(self, cfg: Qwen3Config):
+        super().__init__()
+        self.embed_tokens = VocabEmbedding(cfg.vocab_size, cfg.hidden_size)
+        self.layers = nn.ModuleList(Qwen3DecoderLayer(cfg) for _ in range(cfg.num_hidden_layers))
+        self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.rotary_emb = RotaryEmbedding(cfg.head_dim, cfg.rope_theta)
+
+    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        x = self.embed_tokens(input_ids)
+        # cos/sin computed once and shared by all 28 layers.
+        cos, sin = self.rotary_emb(positions, x.dtype)
+        for layer in self.layers:
+            x = layer(x, cos, sin)
+        return self.norm(x)
+
+
+class Qwen3ForCausalLM(nn.Module):
+    def __init__(self, cfg: Qwen3Config):
+        super().__init__()
+        self.cfg = cfg
+        self.model = Qwen3Model(cfg)
+        self.lm_head = LMHead(cfg.vocab_size, cfg.hidden_size)
+        self.tie_weights()
+
+    def tie_weights(self) -> None:
+        if self.cfg.tie_word_embeddings:
+            # Same Parameter object: one matrix in memory, used at both ends of the model.
+            self.lm_head.weight = self.model.embed_tokens.weight
+
+    @torch.no_grad()
+    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor | None = None) -> torch.Tensor:
+        """input_ids: [T] int64. Returns logits [T, vocab_size] in the model dtype."""
+        if positions is None:
+            # Positions start at 0 for the first token of the prompt.
+            positions = torch.arange(input_ids.shape[0], device=input_ids.device)
+        return self.lm_head(self.model(input_ids, positions))
+
+
+def build_model(
+    model_dir: str | Path, device: str | torch.device = "cuda", dtype: torch.dtype = torch.bfloat16
+) -> tuple[Qwen3ForCausalLM, LoadReport]:
+    """Create the model with no wasted work, then fill it from the checkpoint.
+
+    1. Build on the "meta" device: shapes only, no memory, no random init (random init of
+       1.7B parameters would take seconds and the values are overwritten anyway).
+    2. to_empty(): allocate real, uninitialized memory on the GPU, directly in `dtype`.
+       to_empty replaces parameters one module at a time, which UNTIES a shared parameter and
+       allocates a second copy (measured: +0.58 GiB for 0.6B in fp32). So a tied lm_head is
+       detached before to_empty and re-tied after it.
+    3. Recompute non-checkpoint buffers (RoPE inv_freq, kept in fp32 like HF).
+    4. Strict load.
+    """
+    cfg = Qwen3Config.from_model_dir(model_dir)
+    with torch.device("meta"):
+        model = Qwen3ForCausalLM(cfg)
+    if cfg.tie_word_embeddings:
+        model.lm_head.weight = None  # no allocation for the shared matrix's second name
+    model = model.to(dtype=dtype).to_empty(device=device)
+    model.tie_weights()
+    model.model.rotary_emb = RotaryEmbedding(cfg.head_dim, cfg.rope_theta).to(device)
+    report = load_weights(model, model_dir, cfg.tie_word_embeddings)
+    model.eval()
+    return model, report

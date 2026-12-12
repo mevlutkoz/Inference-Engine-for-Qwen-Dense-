@@ -114,8 +114,13 @@ def load_weights(model: nn.Module, model_dir: str | Path, tie_word_embeddings: b
                     raise WeightLoadError(
                         f"{name}: shape {tuple(src.shape)} in file vs {tuple(param.shape)} in model"
                     )
-                # Move in file dtype first (bf16 -> 2 bytes/elem over PCIe), cast on device.
-                param.copy_(src.to(param.device, non_blocking=False))
+                if src.dtype == param.dtype:
+                    # Direct host -> device copy into the parameter: no temporary GPU tensor.
+                    param.copy_(src)
+                else:
+                    # fp32 test mode: move in the file dtype (2 bytes/elem over PCIe), cast on
+                    # the GPU. Costs one temporary tensor, only in this mode.
+                    param.copy_(src.to(param.device))
                 num_bytes += src.numel() * src.element_size()
 
     tied_checked = False
@@ -123,7 +128,9 @@ def load_weights(model: nn.Module, model_dir: str | Path, tie_word_embeddings: b
         with safe_open(files[LM_HEAD_NAME], framework="pt", device="cpu") as f:
             lm_head = f.get_tensor(LM_HEAD_NAME)
         embed = params[EMBED_NAME]
-        if not torch.equal(lm_head.to(embed.device, embed.dtype), embed):
+        # Compare in row chunks: a whole-matrix copy plus torch.equal's temporary bool mask
+        # would cost 0.87 GiB extra peak VRAM on Qwen3-1.7B (measured).
+        if not _equal_in_chunks(lm_head, embed):
             raise WeightLoadError(
                 "model is tied but the checkpoint's lm_head.weight differs from embed_tokens"
             )
@@ -143,3 +150,11 @@ def _is_non_persistent(model: nn.Module, full_name: str) -> bool:
     module_path, _, buf = full_name.rpartition(".")
     mod = model.get_submodule(module_path) if module_path else model
     return buf in mod._non_persistent_buffers_set
+
+
+def _equal_in_chunks(cpu_tensor: torch.Tensor, param: torch.Tensor, rows: int = 8192) -> bool:
+    for start in range(0, cpu_tensor.shape[0], rows):
+        chunk = cpu_tensor[start : start + rows].to(param.device, param.dtype)
+        if not torch.equal(chunk, param[start : start + rows]):
+            return False
+    return True
