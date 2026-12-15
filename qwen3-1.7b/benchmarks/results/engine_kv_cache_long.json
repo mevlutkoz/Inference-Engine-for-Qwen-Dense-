@@ -1,0 +1,41 @@
+{
+  "label": "kv_cache",
+  "model": "Qwen3-1.7B",
+  "prompt_tokens": 972,
+  "new_tokens": 128,
+  "reps": 5,
+  "ttft_ms": 152.14391601330135,
+  "ttft_all_ms": [
+    146.03393799916375,
+    150.92928199737798,
+    152.14391601330135,
+    152.2935190005228,
+    152.48467901255935
+  ],
+  "total_all_ms": [
+    2105.045368996798,
+    2111.238459998276,
+    2123.410922999028,
+    2126.012352993712,
+    2113.0526929919142
+  ],
+  "tpot_ms": 15.440226590382778,
+  "decode_tok_s": 64.7658889036556,
+  "ceiling_tok_s": 103.98578320268035,
+  "pct_of_ceiling": 0.6228340731676691,
+  "peak_vram_bytes": 4085110784,
+  "kv_cache_bytes": 469762048,
+  "answer_first_40": "This is the first engine for Qwen3-1.7B, targeting the classic softmax attention with GQA. The engine is built using Python, PyTorch, Triton, and CUDA",
+  "env": {
+    "date": "2026-12-15T19:54:23",
+    "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "torch": "2.15.0+cu132",
+    "cuda_runtime": "13.2",
+    "power_profile": "balanced",
+    "driver": "595.99.02",
+    "gpu_power_limit_w": "82.76",
+    "gpu_temp_c": "70",
+    "sm_clock_mhz": "2587",
+    "mem_clock_mhz": "12001"
+  }
+}

@@ -23,7 +23,7 @@ import torch
 from transformers import AutoModelForCausalLM
 
 from qengine.engine.naive_generate import greedy_generate
-from qengine.model.compare import bf16_ulp, strict_fp32
+from qengine.model.compare import first_divergence, hf_fp32_last_logits, near_tie_verdict
 from qengine.model.qwen3 import build_model
 from qengine.tokenizer import Qwen3Tokenizer
 
@@ -79,67 +79,41 @@ def runs():
     _free()
     print(f"\nprompt lengths: { {k: len(p) for k, p in prompts.items()} }, peak VRAM ours {peak_ours / 2**30:.2f} GiB")
 
-    # fp32 confirmation of every divergence (pitfall 24): run HF in fp32 (TF32 off) on the common
-    # prefix and measure the gap between the two competing tokens with ~7 digits of precision.
-    fp32_gap = {}
-    divergences = {}
-    for (k, use_cache), (gen, ref_logits) in hf.items():
-        first = _first_divergence(ours[k].tokens, gen)
+    # fp32 confirmation of every divergence (pitfall 24), HF fp32 loaded alone.
+    keys, prefixes = [], []
+    for (k, use_cache), (gen, _) in hf.items():
+        first = first_divergence(ours[k].tokens, gen)
         if first is not None:
-            divergences[(k, use_cache)] = (
-                prompts[k] + gen[:first], ours[k].tokens[first], gen[first],
-                ours[k].step_logits[first], ref_logits[first],
-            )
-    if divergences:
-        with strict_fp32():
-            hf32 = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32, attn_implementation="eager")
-            hf32 = hf32.to("cuda").eval()
-            with torch.no_grad():
-                for key, (prefix, a, b, ours_bf16, ref_bf16) in divergences.items():
-                    f32 = hf32(torch.tensor([prefix], device="cuda"), use_cache=False).logits[0, -1].float().cpu()
-                    top = f32.topk(50).indices
-                    noise = max((ours_bf16[top] - f32[top]).abs().max().item(),
-                                (ref_bf16[top] - f32[top]).abs().max().item())
-                    fp32_gap[key] = (f32[b] - f32[a]).item(), noise
-            del hf32
-            _free()
-    return tok, prompts, ours, hf, fp32_gap
+            keys.append((k, use_cache))
+            prefixes.append(prompts[k] + gen[:first])
+    fp32 = dict(zip(keys, hf_fp32_last_logits(MODEL, prefixes))) if keys else {}
+    return tok, prompts, ours, hf, fp32
 
 
-def _first_divergence(a, b):
-    return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), None)
-
-
-def _check(ours_tokens, ref_tokens, ref_logits, label, fp32=None):
-    first = _first_divergence(ours_tokens, ref_tokens)
+def _check(res, ref_tokens, ref_logits, label, fp32_logits=None):
+    first = first_divergence(res.tokens, ref_tokens)
     if first is None:
-        assert len(ours_tokens) == len(ref_tokens), f"{label}: same prefix, different length"
-        print(f"{label}: identical ({len(ours_tokens)} tokens)")
+        assert len(res.tokens) == len(ref_tokens), f"{label}: same prefix, different length"
+        print(f"{label}: identical ({len(res.tokens)} tokens)")
         return
-    top2 = ref_logits[first].topk(2).values
-    gap, ulp = (top2[0] - top2[1]).item(), bf16_ulp(top2[0]).item()
-    print(f"{label}: first divergence at step {first}: ours {ours_tokens[first]} vs ref {ref_tokens[first]}, "
-          f"ref top-2 gap {gap:.4f}, bf16 step {ulp:.4f}")
-    assert gap <= ulp, f"{label}: divergence at step {first} is not a near-tie"
-    # In fp32 the two candidates must be closer than the bf16 error measured at this very
-    # position: then which one wins is decided by bf16 rounding, not by a computation error.
-    gap32, noise = fp32
-    print(f"    fp32: logit(ref) - logit(ours) = {gap32:+.4f}, measured bf16 error {noise:.4f}")
-    assert abs(gap32) <= noise, f"{label}: fp32 gap larger than bf16 error, not a near-tie"
+    v = near_tie_verdict(first, res.tokens[first], ref_tokens[first],
+                         res.step_logits[first], ref_logits[first], fp32_logits)
+    print(f"{label}: {v}")
+    assert v.ok, f"{label}: divergence is not a near-tie"
 
 
 @pytest.mark.parametrize("prompt", ["one_token", "chat_short", "chat_thinking", "long_doc"])
 def test_matches_hf_without_cache(runs, prompt):
     _, _, ours, hf, fp32 = runs
     gen, logits = hf[(prompt, False)]
-    _check(ours[prompt].tokens, gen, logits, f"{prompt} vs HF no-cache", fp32.get((prompt, False)))
+    _check(ours[prompt], gen, logits, f"{prompt} vs HF no-cache", fp32.get((prompt, False)))
 
 
 @pytest.mark.parametrize("prompt", ["one_token", "chat_short", "chat_thinking", "long_doc"])
 def test_matches_hf_with_cache(runs, prompt):
     _, _, ours, hf, fp32 = runs
     gen, logits = hf[(prompt, True)]
-    _check(ours[prompt].tokens, gen, logits, f"{prompt} vs HF cached", fp32.get((prompt, True)))
+    _check(ours[prompt], gen, logits, f"{prompt} vs HF cached", fp32.get((prompt, True)))
 
 
 def test_runs_are_long_enough(runs):

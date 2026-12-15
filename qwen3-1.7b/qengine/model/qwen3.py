@@ -24,6 +24,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from qengine.cache.kv_cache import KVCache
 from qengine.config import Qwen3Config
 from qengine.model.layers import LMHead, RMSNorm, RotaryEmbedding, SwiGLUMLP, VocabEmbedding, apply_rope
 from qengine.model.loader import LoadReport, load_weights
@@ -32,9 +33,12 @@ from qengine.model.loader import LoadReport, load_weights
 def causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> torch.Tensor:
     """softmax(q k^T * scale + causal_mask) v, written out step by step.
 
-    q: [T, Hq, D], k, v: [T, Hkv, D]  ->  out: [T, Hq, D]
+    q: [Tq, Hq, D], k, v: [Tk, Hkv, D]  ->  out: [Tq, Hq, D]
+    The queries are the LAST Tq of the Tk positions (Tq == Tk: prefill without history;
+    Tq == 1: one decode step that sees the whole cache).
     """
     T, num_heads, _ = q.shape
+    Tk = k.shape[0]
     num_kv_heads = k.shape[1]
     groups = num_heads // num_kv_heads
 
@@ -50,11 +54,13 @@ def causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: f
     # scores[h, i, j] = how much token i (query) looks at token j (key). Scaled by 1/sqrt(head_dim)
     # (head_dim from config: 128, even on Qwen3-0.6B where hidden/heads = 64) so the softmax
     # does not saturate as head_dim grows.
-    scores = torch.matmul(q, k.transpose(1, 2)) * scale  # [H, T, T]
+    scores = torch.matmul(q, k.transpose(1, 2)) * scale  # [H, Tq, Tk]
 
-    # Causal mask: token i may only see tokens j <= i. Future positions get -inf, which the
-    # softmax turns into exactly 0 weight.
-    future = torch.ones(T, T, dtype=torch.bool, device=q.device).triu(diagonal=1)
+    # Causal mask: query i sits at absolute position i + (Tk - T) and may only see keys
+    # j <= that position. Future positions get -inf, which the softmax turns into exactly 0.
+    #   Tq == Tk:  the usual lower-triangular mask.
+    #   Tq == 1:   offset Tk - 1, nothing is masked (a new token sees all of the past).
+    future = torch.ones(T, Tk, dtype=torch.bool, device=q.device).triu(diagonal=Tk - T + 1)
     scores = scores.masked_fill(future, float("-inf"))
 
     # Softmax in fp32 (bf16 exp/sum loses precision on long rows), then back to model dtype,
@@ -66,8 +72,9 @@ def causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: f
 
 
 class Qwen3Attention(nn.Module):
-    def __init__(self, cfg: Qwen3Config):
+    def __init__(self, cfg: Qwen3Config, layer_idx: int = 0):
         super().__init__()
+        self.layer_idx = layer_idx  # which slab of the KV cache this layer owns
         self.num_heads = cfg.num_attention_heads
         self.num_kv_heads = cfg.num_key_value_heads
         self.head_dim = cfg.head_dim
@@ -84,7 +91,10 @@ class Qwen3Attention(nn.Module):
         self.q_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps)
         self.k_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+        kv_cache: KVCache | None = None, start_pos: int = 0,
+    ) -> torch.Tensor:
         T = x.shape[0]
         # Linear outputs are fresh, contiguous tensors, so view is safe here.
         q = self.q_proj(x).view(T, self.num_heads, self.head_dim)
@@ -96,22 +106,31 @@ class Qwen3Attention(nn.Module):
         q = apply_rope(self.q_norm(q), cos, sin)
         k = apply_rope(self.k_norm(k), cos, sin)
 
+        if kv_cache is not None:
+            # Save this step's K/V (already normalized and rotated: RoPE is applied once, at
+            # the token's own position, and never again), then attend over everything so far.
+            kv_cache.store(self.layer_idx, start_pos, k, v)
+            k, v = kv_cache.get(self.layer_idx, start_pos + T)
+
         out = causal_attention(q, k, v, self.scale)  # [T, Hq, D], non-contiguous
         return self.o_proj(out.reshape(T, self.num_heads * self.head_dim))
 
 
 class Qwen3DecoderLayer(nn.Module):
-    def __init__(self, cfg: Qwen3Config):
+    def __init__(self, cfg: Qwen3Config, layer_idx: int = 0):
         super().__init__()
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-        self.self_attn = Qwen3Attention(cfg)
+        self.self_attn = Qwen3Attention(cfg, layer_idx)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.mlp = SwiGLUMLP(cfg.hidden_size, cfg.intermediate_size)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+        kv_cache: KVCache | None = None, start_pos: int = 0,
+    ) -> torch.Tensor:
         # The residual stream stays in the model dtype (bf16), like HF: each branch adds its
         # result to the running sum. (Some engines keep it in fp32; that would not match HF.)
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin)
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin, kv_cache, start_pos)
         x = x + self.mlp(self.post_attention_layernorm(x))
         return x
 
@@ -120,16 +139,19 @@ class Qwen3Model(nn.Module):
     def __init__(self, cfg: Qwen3Config):
         super().__init__()
         self.embed_tokens = VocabEmbedding(cfg.vocab_size, cfg.hidden_size)
-        self.layers = nn.ModuleList(Qwen3DecoderLayer(cfg) for _ in range(cfg.num_hidden_layers))
+        self.layers = nn.ModuleList(Qwen3DecoderLayer(cfg, i) for i in range(cfg.num_hidden_layers))
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.rotary_emb = RotaryEmbedding(cfg.head_dim, cfg.rope_theta)
 
-    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, input_ids: torch.Tensor, positions: torch.Tensor,
+        kv_cache: KVCache | None = None, start_pos: int = 0,
+    ) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
         # cos/sin computed once and shared by all 28 layers.
         cos, sin = self.rotary_emb(positions, x.dtype)
         for layer in self.layers:
-            x = layer(x, cos, sin)
+            x = layer(x, cos, sin, kv_cache, start_pos)
         return self.norm(x)
 
 
@@ -148,18 +170,22 @@ class Qwen3ForCausalLM(nn.Module):
 
     @torch.no_grad()
     def forward(
-        self, input_ids: torch.Tensor, positions: torch.Tensor | None = None, last_only: bool = False
+        self, input_ids: torch.Tensor, positions: torch.Tensor | None = None, last_only: bool = False,
+        kv_cache: KVCache | None = None, start_pos: int = 0,
     ) -> torch.Tensor:
         """input_ids: [T] int64. Returns logits [T, vocab_size] in the model dtype.
 
         last_only=True scores only the last position (all generation needs): [1, vocab_size].
         Saves T x 151936 logits (0.3 GB at T=1000 in bf16) and matches HF generate, which
         uses logits_to_keep=1; the LM head matmul then has the same shape on both sides.
+
+        With a kv_cache, input_ids are the NEW tokens only, at positions start_pos.. ; the
+        cache supplies K/V of positions 0..start_pos-1.
         """
         if positions is None:
             # Positions start at 0 for the first token of the prompt.
-            positions = torch.arange(input_ids.shape[0], device=input_ids.device)
-        hidden = self.model(input_ids, positions)
+            positions = torch.arange(start_pos, start_pos + input_ids.shape[0], device=input_ids.device)
+        hidden = self.model(input_ids, positions, kv_cache, start_pos)
         if last_only:
             hidden = hidden[-1:]
         return self.lm_head(hidden)

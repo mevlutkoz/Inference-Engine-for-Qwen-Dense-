@@ -78,3 +78,17 @@ Peak VRAM 3.85 GiB (weights 3.205 GiB + activations at context 2000). Load: 310 
 Correctness (no speed): bit-identical to HF eager for per-layer outputs and logits (0.6B fp32,
 1.7B bf16, 1 / 26 / 1000 tokens) and for 50 greedy tokens vs HF without cache; vs HF with cache,
 two proven near-ties. Details in `docs/phase-1.md`.
+
+---
+
+## Phase 2 (started 2026-12-15): single-user speed, step by step
+
+Protocol = phase 0 HF baseline (`benchmarks/engine_bench.py`): 23-token chat prompt (thinking
+off), 128 new tokens (EOS ignored), 3 warmups, 5 reps, median; ceiling at the average decode
+context (107.3 tok/s). `--long`: 972-token prompt, ceiling 104.0 tok/s. Power profile: balanced.
+Target: >= 96.6 tok/s (90%).
+
+| Sub-step | TTFT | TPOT | Decode tok/s | % of ceiling | TPOT, 972-tok prompt | Peak VRAM |
+|---|---|---|---|---|---|---|
+| Phase 1 (no cache), from `naive_generate.json` | - | ~16-17 ms (ctx ~87) | ~60 | ~56% | 191.6 ms (ctx 1000) | 3.85 GiB |
+| 1. KV cache (contiguous, 448 MiB) | 16.12 ms | 15.21 ms | 65.8 | 61.3% | 15.44 ms (64.8 tok/s, 62.3%) | 3.68 / 3.80 GiB |

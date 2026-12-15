@@ -1,0 +1,119 @@
+# Phase 2 plan: single-user speed
+
+Status: **approved** (2026-12-15)
+
+## 1. What will we do in this phase?
+
+We turn the phase 1 reference model into a fast batch-size-1 engine: a KV cache with separate
+prefill and decode paths, preallocated memory, fused weights, FlashInfer attention, fused small
+kernels (one written by us in Triton) and a CUDA-graph-captured decode step. Every step is
+measured before/after and re-checked for correctness against the phase 1 reference.
+
+## 2. Why is it needed?
+
+Phase 1 is correct but slow, measured (Qwen3-1.7B bf16, balanced):
+
+| Context | ms / step | tok/s | % of 107.6 ceiling |
+|---|---|---|---|
+| 1 | 16.2 | 61.9 | 57.5% |
+| 1000 | 191.6 | 5.2 | 4.9% |
+
+Two separate problems:
+1. **Recomputation:** without a cache, every step reprocesses the whole context (cost grows with
+   context, attention quadratically). Fix: KV cache.
+2. **Overhead at short context:** even one token takes 16.2 ms while reading the weights takes
+   9.3 ms. The gap is CPU launch overhead (hundreds of small kernels per step), unfused small ops
+   (each one re-reads its input from VRAM) and Python. Fix: fusion + CUDA graphs.
+
+Target (CLAUDE.md, raised after phase 0): **>= 90% of the ceiling**. Measured with the same
+protocol as the phase 0 HF baseline (23-token chat prompt, thinking off, 128 new tokens,
+3 warmups, 5 reps, median; ceiling at the average decode context 107.3 tok/s):
+**>= 96.6 tok/s, i.e. TPOT <= 10.35 ms.** HF's best (static cache + torch.compile) is 91.9 tok/s.
+
+## 3. Options and SOTA
+
+| Topic | Option | Who uses it | Pros | Cons |
+|---|---|---|---|---|
+| KV cache layout | **Contiguous per sequence `[layers, max_len, kv_heads, head_dim]`** | gpt-fast, HF static cache | Simple, fixed shapes (graph-friendly) | Wastes memory with many requests |
+| | Paged blocks | **vLLM, SGLang (SOTA for serving)** | No fragmentation, prefix sharing | Block tables; that is phase 3 |
+| Attention kernel | Our matmul+softmax (phase 1) | reference | Readable | Materializes [H, T, T] scores; slow |
+| | `F.scaled_dot_product_attention` | HF sdpa, gpt-fast | Built in | Generic; decode with GQA not optimal |
+| | **FlashInfer prefill/decode** | **vLLM, SGLang default on many GPUs (SOTA on sm_120)** | Tuned for decode + GQA, paged-ready, tested on this GPU in phase 0 | External library |
+| | FlashAttention-3/4 | Hopper / sm_100 only | | **Does not run on sm_120** |
+| Small-op fusion | `torch.compile` (Inductor -> Triton) | vLLM V1, gpt-fast | Automatic, often very good | Opaque, compile time, recompiles on shape change |
+| | **Hand-written Triton** | SGLang, Liger, unsloth | Full control, learnable | Our code to test |
+| | FlashInfer fused kernels (`fused_add_rmsnorm`, `fused_qk_rmsnorm_rope`, `silu_and_mul`) | **SGLang, vLLM (custom CUDA ops)** | Production-tuned | Black box |
+| CPU overhead | **CUDA graph capture of the decode step** | **vLLM, SGLang (SOTA)** | Whole step = one launch | Static shapes/addresses required |
+| | `torch.compile(mode="reduce-overhead")` | gpt-fast, HF compiled | One line | Less control, harder to debug |
+| Weight layout | **Fused QKV and gate_up matrices** | vLLM, SGLang | Fewer, larger GEMMs (better bandwidth) | Loader must concatenate shards |
+
+**SOTA for bs=1 decode today:** contiguous or paged KV + FlashInfer/FA attention + fused norm/
+rope/activation kernels + full CUDA graph of the decode step, with weights read once per token
+(fused projections). gpt-fast reached a similar result with torch.compile alone; vLLM V1 combines
+torch.compile with CUDA graphs.
+
+## 4. Our choices and why
+
+- Follow the roadmap order: KV cache -> static memory -> fused weights -> FlashInfer -> fused
+  kernels -> CUDA graphs -> profiling. Each step is one idea, measured alone, so we know what each
+  contributes.
+- Contiguous KV cache now (max_len default 4096: 4096 tokens x 112 KiB (all 28 layers, K and V) = **448 MiB**);
+  paging is phase 3.
+- Kernel fusion: measure `torch.compile` first, then FlashInfer's fused kernels, then **our own
+  Triton fused residual-add + RMSNorm**, and compare all three. Keep the fastest that passes the
+  tolerances; keep the others as tested alternatives.
+- Our own CUDA graph capture (not `reduce-overhead`), so the mechanism is visible and reusable
+  for phase 3's multi-batch-size graphs.
+- The phase 1 model stays as the **reference path** (selectable attention backend `"torch"`), so
+  fp32 tests keep running (FlashInfer supports only fp16/bf16).
+- No new dependency: FlashInfer, Triton, torch.compile and Nsight Systems (`/usr/local/cuda/bin/nsys`,
+  system install, profiling without sudo: CPU sampling off) are already available.
+
+## 5. Sub-steps
+
+1. **KV cache + prefill/decode split + benchmark harness.** `qengine/cache/kv_cache.py` (contiguous),
+   attention writes new K/V and reads the cache; `qengine/engine/generate.py` (prefill once, then
+   one token per step); `benchmarks/engine_bench.py` (same protocol as HF baseline: TTFT, TPOT,
+   tok/s, % of ceiling, peak VRAM). Expect the biggest jump at long context.
+2. **Static memory.** Preallocated cache and decode buffers, positions/slots as tensors, no
+   allocation inside the decode step (checked with the allocator's counters). Prerequisite for graphs.
+3. **Weight fusion.** One `qkv_proj` [q+k+v, hidden] and one `gate_up_proj` [2 x inter, hidden];
+   loader concatenates shards (renaming table). Measure.
+4. **FlashInfer attention** for prefill (`single_prefill_with_kv_cache`, causal) and decode
+   (`single_decode_with_kv_cache`), correctness against our torch attention. Measure.
+5. **Fused kernels.** residual-add + RMSNorm, QK-Norm + RoPE, SiLU x mul: (a) torch.compile,
+   (b) FlashInfer fused ops, (c) our Triton residual-add + RMSNorm. Kernel-level tests, timings,
+   comparison table.
+6. **CUDA graph for decode.** Capture once per max_len, replay per token; static input/output
+   buffers. **Nsight Systems timeline before/after** to show the CPU-overhead gaps disappearing.
+7. **Profiling + wrap-up.** `nsys` per-kernel breakdown of one decode step (table: kernel, time,
+   bytes, achieved GB/s), contribution table of every step in BENCHMARKS, `docs/phase-2.md`, demo,
+   comprehension questions.
+
+## 6. Success criteria and tolerances (fixed now)
+
+| Check | Model / dtype | Criterion |
+|---|---|---|
+| Decode speed (protocol in section 2) | 1.7B bf16 | **>= 96.6 tok/s (>= 90% of 107.3)** |
+| Cached vs reference logits, every decode step | 0.6B fp32, torch attention, TF32 off | max abs diff <= 1e-3, argmax identical (phase 1 bound) |
+| Greedy, 4 phase-1 prompts x 50 tokens + one 200-token run | 1.7B bf16, final engine vs phase 1 reference | identical, or first divergence is a near-tie (phase 1 rule: bf16 gap <= 1 step AND fp32 gap < measured bf16 error) |
+| Prefill logits | 1.7B bf16, 1 / 26 / 1000 tokens | argmax identical except near-ties (same rule) |
+| FlashInfer attention vs torch attention | bf16, kv_len 1..4096, prefill + decode | atol = rtol = 1e-2 (phase 0 FlashInfer test bound) |
+| Fused norm / activation kernels vs torch | bf16 | every element within 1 bf16 step of the torch result |
+| No allocation in decode step | | allocator counters unchanged across 100 decode steps |
+| Memory | | peak VRAM reported each sub-step; KV cache bytes = 112 KiB x max_len |
+| Full suite | | `uv run pytest` green, phase 0 and 1 tests included |
+
+Tolerance reasoning: kernels that reorder fp32 sums cannot be bit-identical to torch, but they
+must stay within bf16 rounding (1 step). A real bug (wrong pairing, wrong eps, missing residual)
+gives errors of many steps.
+
+## 7. Risks and open questions
+
+- **GEMV efficiency.** At bs=1 every linear layer is a matrix-vector product; cuBLAS bf16 GEMV may
+  not reach 370 GB/s on every shape (LM head 151936 x 2048 = 0.62 GB is 18% of all bytes).
+  Step 7's profile will show it; if it blocks the 90% target, options (custom Triton GEMV, split-K)
+  will be proposed before any work.
+- **Thermals / power profile:** all measurements in "balanced", as in phase 0; noted per run.
+- **nsys version** (2026.1.3, from the system CUDA 13.3 install) must work with driver 595.99.02;
+  verified with a tiny trace in sub-step 6 before relying on it.

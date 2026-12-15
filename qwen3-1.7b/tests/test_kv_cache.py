@@ -1,0 +1,143 @@
+"""KV cache + prefill/decode split (phase 2, sub-step 1).
+
+Tolerances (fixed in docs/phase-2-plan.md):
+  * 0.6B fp32 (TF32 off): cached decode logits vs full recompute: max abs diff <= 1e-3,
+    argmax identical at every step. Prefill through the cache is bit-identical.
+  * 1.7B bf16: greedy vs the phase 1 reference loop: identical, or the first divergence is a
+    near-tie by the phase 1 rule (bf16 gap <= 1 step AND fp32 gap < measured bf16 error).
+"""
+
+import gc
+
+import pytest
+import torch
+
+from qengine.cache.kv_cache import KVCache
+from qengine.config import Qwen3Config
+from qengine.engine.generate import generate
+from qengine.engine.naive_generate import greedy_generate
+from qengine.model.compare import first_divergence, hf_fp32_last_logits, near_tie_verdict, strict_fp32
+from qengine.model.qwen3 import build_model, causal_attention
+from qengine.tokenizer import Qwen3Tokenizer
+
+M06, M17 = "models/Qwen3-0.6B", "models/Qwen3-1.7B"
+
+
+def _free():
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+# ---------------- unit tests ----------------
+
+def test_cache_size_is_112_kib_per_token():
+    cfg = Qwen3Config.from_model_dir(M17)
+    c = KVCache(cfg, 4096, "cuda", torch.bfloat16)
+    assert c.nbytes == 4096 * 112 * 1024
+    assert c.k.shape == (28, 4096, 8, 128)
+
+
+def test_store_get_and_overflow():
+    cfg = Qwen3Config.from_model_dir(M06)
+    c = KVCache(cfg, 8, "cuda", torch.float32)
+    k = torch.randn(3, cfg.num_key_value_heads, cfg.head_dim, device="cuda")
+    c.store(5, 2, k, -k)
+    kk, vv = c.get(5, 5)
+    assert torch.equal(kk[2:5], k) and torch.equal(vv[2:5], -k)
+    assert kk.is_contiguous()  # NHD block, ready for FlashInfer
+    with pytest.raises(ValueError, match="full"):
+        c.store(0, 6, k, k)
+
+
+def test_offset_causal_mask():
+    # One query at the end (decode) == the last row of full causal attention.
+    g = torch.Generator(device="cuda").manual_seed(0)
+    q = torch.randn(9, 4, 16, device="cuda", generator=g)
+    k = torch.randn(9, 2, 16, device="cuda", generator=g)
+    v = torch.randn(9, 2, 16, device="cuda", generator=g)
+    with strict_fp32():
+        full = causal_attention(q, k, v, 0.25)
+        last = causal_attention(q[-1:], k, v, 0.25)
+        tail = causal_attention(q[-3:], k, v, 0.25)  # chunk of 3 at the end
+    torch.testing.assert_close(last, full[-1:], rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(tail, full[-3:], rtol=1e-5, atol=1e-6)
+
+
+# ---------------- 0.6B fp32: cached logits vs full recompute ----------------
+
+@pytest.fixture(scope="module")
+def tok():
+    return Qwen3Tokenizer(M17)
+
+
+def _prompts(tok):
+    doc = tok.decode(tok.encode(open("CLAUDE.md").read())[:950])
+    return {
+        "one_token": tok.encode("The"),
+        "chat_short": tok.encode_chat(
+            [{"role": "user", "content": "Türkiye'nin başkenti neresidir? Kısaca açıkla."}], enable_thinking=False),
+        "chat_thinking": tok.encode_chat([{"role": "user", "content": "What is a KV cache in LLM inference?"}]),
+        "long_doc": tok.encode_chat(
+            [{"role": "user", "content": doc + "\n\nSummarize the text above in three sentences."}],
+            enable_thinking=False),
+    }
+
+
+@pytest.mark.parametrize("prompt", ["one_token", "chat_short", "long_doc"])
+def test_fp32_cached_logits_match_recompute(tok, prompt):
+    ids = _prompts(tok)[prompt]
+    steps = 30
+    with strict_fp32():
+        model, _ = build_model(M06, "cuda", torch.float32)
+        cache = KVCache(model.cfg, 2048, "cuda", torch.float32)
+        res = generate(model, cache, ids, steps, tok.eos_token_ids, ignore_eos=True, keep_logits=True)
+        with torch.no_grad():
+            # Prefill through the cache runs the same ops on the same shapes: bit-identical.
+            full_prefill = model(torch.tensor(ids, device="cuda"), last_only=True)[0].float().cpu()
+            assert torch.equal(res.step_logits[0], full_prefill)
+            worst = 0.0
+            for i in range(1, steps):
+                seq = torch.tensor(ids + res.tokens[:i], device="cuda")
+                ref = model(seq, last_only=True)[0].float().cpu()
+                diff = (res.step_logits[i] - ref).abs().max().item()
+                worst = max(worst, diff)
+                assert diff <= 1e-3, f"step {i}: {diff}"
+                assert res.step_logits[i].argmax() == ref.argmax(), f"step {i}"
+    print(f"\n{prompt}: worst cached-vs-recompute logit diff over {steps} steps = {worst:.2e}")
+    del model, cache
+    _free()
+
+
+# ---------------- 1.7B bf16: greedy vs the phase 1 reference ----------------
+
+@pytest.fixture(scope="module")
+def bf16_runs(tok):
+    prompts = _prompts(tok)
+    lengths = {k: 50 for k in prompts} | {"chat_thinking": 200}
+    model, _ = build_model(M17, "cuda", torch.bfloat16)
+    cache = KVCache(model.cfg, 4096, "cuda", torch.bfloat16)
+    torch.cuda.reset_peak_memory_stats()
+    cached = {k: generate(model, cache, p, lengths[k], tok.eos_token_ids, keep_logits=True) for k, p in prompts.items()}
+    peak = torch.cuda.max_memory_allocated()
+    ref = {k: greedy_generate(model, p, lengths[k], tok.eos_token_ids, keep_logits=True) for k, p in prompts.items()}
+    del model, cache
+    _free()
+    print(f"\npeak VRAM (cached runs) {peak / 2**30:.2f} GiB")
+    keys = [k for k in prompts if first_divergence(cached[k].tokens, ref[k].tokens) is not None]
+    prefixes = [prompts[k] + ref[k].tokens[: first_divergence(cached[k].tokens, ref[k].tokens)] for k in keys]
+    fp32 = dict(zip(keys, hf_fp32_last_logits(M17, prefixes))) if keys else {}
+    return cached, ref, fp32
+
+
+@pytest.mark.parametrize("prompt", ["one_token", "chat_short", "chat_thinking", "long_doc"])
+def test_bf16_greedy_matches_reference(bf16_runs, prompt):
+    cached, ref, fp32 = bf16_runs
+    a, b = cached[prompt], ref[prompt]
+    first = first_divergence(a.tokens, b.tokens)
+    if first is None:
+        assert a.tokens == b.tokens
+        print(f"{prompt}: identical ({len(a.tokens)} tokens)")
+        return
+    v = near_tie_verdict(first, a.tokens[first], b.tokens[first], a.step_logits[first], b.step_logits[first], fp32[prompt])
+    print(f"{prompt}: {v}")
+    assert v.ok

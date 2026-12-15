@@ -166,3 +166,56 @@ def argmax_mismatches(ours_logits: torch.Tensor, ref_logits: torch.Tensor) -> li
             (top2[0] - top2[1]).item(), bf16_ulp(top2[0]).item(),
         ))
     return out
+
+
+# ---------------- greedy divergence analysis (phase 1 near-tie rule) ----------------
+
+def first_divergence(a: list[int], b: list[int]) -> int | None:
+    return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), None)
+
+
+def hf_fp32_last_logits(model_dir: str | Path, prefixes: list[list[int]]) -> list[torch.Tensor]:
+    """Last-position logits of each prefix from HF in fp32 (TF32 off), loaded alone (1.7B fp32
+    = 6.4 GiB, so nothing else may be on the GPU)."""
+    from transformers import AutoModelForCausalLM
+
+    out = []
+    with strict_fp32():
+        model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32, attn_implementation="eager")
+        model = model.to("cuda").eval()
+        with torch.no_grad():
+            for p in prefixes:
+                out.append(model(torch.tensor([p], device="cuda"), use_cache=False).logits[0, -1].float().cpu())
+    _free(model)
+    return out
+
+
+@dataclass
+class NearTieVerdict:
+    step: int
+    ours: int
+    ref: int
+    bf16_gap: float     # reference top-2 gap (bf16)
+    bf16_step: float    # bf16 resolution there
+    fp32_gap: float     # fp32 logit(ref) - logit(ours)
+    bf16_error: float   # measured max |bf16 - fp32| over the fp32 top-50, both sides
+
+    @property
+    def ok(self) -> bool:
+        return self.bf16_gap <= self.bf16_step and abs(self.fp32_gap) <= self.bf16_error
+
+    def __str__(self) -> str:
+        return (f"step {self.step}: ours {self.ours} vs ref {self.ref}; bf16 gap {self.bf16_gap:.4f} "
+                f"(step {self.bf16_step:.4f}); fp32 gap {self.fp32_gap:+.4f} (bf16 error {self.bf16_error:.4f}) "
+                f"-> {'near-tie' if self.ok else 'NOT a near-tie'}")
+
+
+def near_tie_verdict(step, ours_tok, ref_tok, ours_logits, ref_logits, fp32_logits) -> NearTieVerdict:
+    """Phase 1 rule: (1) reference bf16 top-2 gap within one bf16 step AND (2) fp32 gap between
+    the two competing tokens below the bf16 error measured at this position."""
+    top2 = ref_logits.topk(2).values
+    top = fp32_logits.topk(50).indices
+    err = max((ours_logits[top] - fp32_logits[top]).abs().max().item(),
+              (ref_logits[top] - fp32_logits[top]).abs().max().item())
+    return NearTieVerdict(step, ours_tok, ref_tok, (top2[0] - top2[1]).item(), bf16_ulp(top2[0]).item(),
+                          (fp32_logits[ref_tok] - fp32_logits[ours_tok]).item(), err)
