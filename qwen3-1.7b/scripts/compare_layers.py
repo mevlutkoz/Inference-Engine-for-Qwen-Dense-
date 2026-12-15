@@ -37,8 +37,8 @@ def main() -> None:
 
     ctx = strict_fp32() if dtype == torch.float32 else contextlib.nullcontext()
     with ctx:
-        ours, peak_ours = run_ours(args.model, ids, dtype)
-        hf, peak_hf = run_hf(args.model, ids, dtype)
+        (ours,), peak_ours = run_ours(args.model, [ids], dtype)
+        (hf,), peak_hf = run_hf(args.model, [ids], dtype)
 
     print(f"model={args.model} dtype={args.dtype} tokens={args.tokens}")
     print(format_rows(diff_rows(ours, hf)))

@@ -78,17 +78,18 @@ def _free(model) -> int:
     return peak
 
 
-def run_ours(model_dir: str | Path, ids: torch.Tensor, dtype: torch.dtype) -> tuple[dict, int]:
+def run_ours(model_dir: str | Path, ids_list: list[torch.Tensor], dtype: torch.dtype) -> tuple[list[dict], int]:
+    """Load our model once, run every id sequence, return per-run activations and peak VRAM."""
     from qengine.model.qwen3 import build_model
 
     torch.cuda.reset_peak_memory_stats()
     model, _ = build_model(model_dir, "cuda", dtype)
     names = hooked_module_names(model.cfg)
-    acts = _capture(model, names, lambda: model(ids.cuda()))
-    return acts, _free(model)
+    runs = [_capture(model, names, lambda ids=ids: model(ids.cuda())) for ids in ids_list]
+    return runs, _free(model)
 
 
-def run_hf(model_dir: str | Path, ids: torch.Tensor, dtype: torch.dtype) -> tuple[dict, int]:
+def run_hf(model_dir: str | Path, ids_list: list[torch.Tensor], dtype: torch.dtype) -> tuple[list[dict], int]:
     from transformers import AutoModelForCausalLM
 
     torch.cuda.reset_peak_memory_stats()
@@ -99,8 +100,11 @@ def run_hf(model_dir: str | Path, ids: torch.Tensor, dtype: torch.dtype) -> tupl
     model = model.to("cuda").eval()
     names = hooked_module_names(Qwen3Config.from_model_dir(model_dir))
     with torch.no_grad():
-        acts = _capture(model, names, lambda: model(ids[None].cuda(), use_cache=False))
-    return acts, _free(model)
+        runs = [
+            _capture(model, names, lambda ids=ids: model(ids[None].cuda(), use_cache=False))
+            for ids in ids_list
+        ]
+    return runs, _free(model)
 
 
 @dataclass
@@ -129,3 +133,36 @@ def format_rows(rows: list[Row]) -> str:
     for r in rows:
         lines.append(f"{r.name:<22} {r.max_abs_diff:>14.3e} {r.max_abs_ref:>12.3e} {r.rel:>10.2e}")
     return "\n".join(lines)
+
+
+def bf16_ulp(x: torch.Tensor) -> torch.Tensor:
+    """Spacing between neighbouring bf16 values at magnitude |x| (bf16 has 8 significant bits)."""
+    exp = torch.floor(torch.log2(x.abs().clamp_min(2.0**-126)))
+    return torch.pow(2.0, exp - 7)
+
+
+@dataclass
+class ArgmaxMismatch:
+    position: int
+    ours: int
+    ref: int
+    ref_gap: float  # top-1 minus top-2 logit of the reference at this position
+    ulp: float      # bf16 resolution at the top-1 logit's magnitude
+
+    @property
+    def near_tie(self) -> bool:
+        # The two best tokens are at most one bf16 step apart: rounding alone can swap them.
+        return self.ref_gap <= self.ulp
+
+
+def argmax_mismatches(ours_logits: torch.Tensor, ref_logits: torch.Tensor) -> list[ArgmaxMismatch]:
+    """Every position where the greedy token differs, with the reference's top-2 gap."""
+    a, b = ours_logits.argmax(-1), ref_logits.argmax(-1)
+    out = []
+    for pos in torch.nonzero(a != b).flatten().tolist():
+        top2 = ref_logits[pos].topk(2).values
+        out.append(ArgmaxMismatch(
+            pos, int(a[pos]), int(b[pos]),
+            (top2[0] - top2[1]).item(), bf16_ulp(top2[0]).item(),
+        ))
+    return out
