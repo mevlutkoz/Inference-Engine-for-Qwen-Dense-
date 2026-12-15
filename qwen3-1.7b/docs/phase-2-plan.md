@@ -117,3 +117,13 @@ gives errors of many steps.
 - **Thermals / power profile:** all measurements in "balanced", as in phase 0; noted per run.
 - **nsys version** (2026.1.3, from the system CUDA 13.3 install) must work with driver 595.99.02;
   verified with a tiny trace in sub-step 6 before relying on it.
+
+## 8. Change log
+
+**2026-12-15, sub-step 2: "no allocation in decode step" split into what eager mode can and
+cannot guarantee.** Measured: an eager decode step launches ~1680 kernels and makes ~1920
+caching-allocator allocations (every PyTorch op returns a new tensor); zero is impossible
+without graphs. Sub-step 2 now guarantees and tests: no host->device copy in decode, no new
+cudaMalloc segment and no memory growth over 100 steps, RoPE table bit-identical, copy-free GQA.
+The original criterion, **allocator counters unchanged across 100 decode steps, is kept
+unchanged and moves to sub-step 6** (CUDA graph replay performs no allocator calls).

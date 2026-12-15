@@ -28,6 +28,22 @@ class RotaryEmbedding(nn.Module):
         # refuses persistent buffers).
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
+        self.cos_table: torch.Tensor | None = None
+        self.sin_table: torch.Tensor | None = None
+
+    @torch.no_grad()
+    def precompute(self, max_len: int, dtype: torch.dtype) -> None:
+        """Build cos/sin for positions 0..max_len-1 once (phase 2: no per-step trig, no
+        per-step allocations). Same elementwise ops as forward(), so every row is bit-identical
+        to computing that position on the fly."""
+        positions = torch.arange(max_len, device=self.inv_freq.device)
+        self.cos_table, self.sin_table = self.forward(positions, dtype)
+
+    def table_slice(self, start: int, length: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """cos/sin rows start..start+length-1 as views (no copy, no kernel)."""
+        assert self.cos_table is not None, "call precompute() first"
+        return self.cos_table[start : start + length], self.sin_table[start : start + length]
+
     @torch.no_grad()
     def forward(self, positions: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
         """positions: int tensor [T] (starting at 0 for the first prompt token).

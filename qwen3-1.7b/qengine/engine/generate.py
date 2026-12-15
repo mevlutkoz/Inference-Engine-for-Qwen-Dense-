@@ -30,15 +30,19 @@ def generate(
 ) -> GenerationResult:
     """step_seconds[0] is prefill + first token (TTFT); the rest are decode steps (TPOT)."""
     device = kv_cache.k.device
+    rope = model.model.rotary_emb
+    if rope.cos_table is None or rope.cos_table.shape[0] < kv_cache.max_len:
+        rope.precompute(kv_cache.max_len, kv_cache.k.dtype)  # once per engine, not per step
     res = GenerationResult(prompt_len=len(prompt_ids), tokens=[], stopped_on_eos=False)
-    ids = torch.tensor(prompt_ids, dtype=torch.long, device=device)
+    ids = torch.tensor(prompt_ids, dtype=torch.long, device=device)  # one host->device copy, at prefill
     pos = 0  # number of positions already in the cache
     for _ in range(max_new_tokens):
         t0 = time.perf_counter()
         # The cache is simply overwritten from position 0 on a new prompt: no clearing needed,
         # attention only ever reads positions < pos + len(ids).
         logits = model(ids, last_only=True, kv_cache=kv_cache, start_pos=pos)[0]
-        next_id = int(torch.argmax(logits))  # int() waits for the GPU
+        next_gpu = torch.argmax(logits).view(1)  # stays on the GPU: it is the next step's input
+        next_id = int(next_gpu)  # the host needs it for EOS / output; this is the per-step sync
         res.step_seconds.append(time.perf_counter() - t0)
         if keep_logits:
             res.step_logits.append(logits.float().cpu())
@@ -47,5 +51,5 @@ def generate(
         if next_id in eos_token_ids and not ignore_eos:
             res.stopped_on_eos = True
             break
-        ids = torch.tensor([next_id], dtype=torch.long, device=device)
+        ids = next_gpu  # no host->device copy in decode
     return res

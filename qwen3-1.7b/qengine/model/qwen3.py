@@ -71,6 +71,33 @@ def causal_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: f
     return out.transpose(0, 1)  # [T, H, D]
 
 
+def cached_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> torch.Tensor:
+    """Same math as causal_attention, for the KV-cache path, without copying the cache.
+
+    causal_attention expands K/V to all 16 query heads with repeat_interleave: at 1000 tokens of
+    context that copies ~8 MB per layer per step. Instead we group the QUERIES:
+
+        q [Tq, 16, D] -> [8 kv heads, 2 * Tq, D]     (heads 2i and 2i+1 go to KV head i)
+        k [Tk,  8, D] -> [8 kv heads, D, Tk]         (a transposed view, no copy)
+        scores = q @ k  -> [8, 2 * Tq, Tk]
+
+    Decode (Tq == 1) needs no mask at all: the new token may see every cached position.
+    """
+    Tq, num_heads, D = q.shape
+    Tk, num_kv_heads, _ = k.shape
+    groups = num_heads // num_kv_heads
+    # [Tq, Hkv, g, D] -> [Hkv, g, Tq, D] -> [Hkv, g*Tq, D]; head h = kv * groups + j (GQA order).
+    qg = q.view(Tq, num_kv_heads, groups, D).permute(1, 2, 0, 3).reshape(num_kv_heads, groups * Tq, D)
+    scores = torch.matmul(qg, k.permute(1, 2, 0)) * scale  # [Hkv, g*Tq, Tk]
+    if Tq > 1:
+        future = torch.ones(Tq, Tk, dtype=torch.bool, device=q.device).triu(diagonal=Tk - Tq + 1)
+        scores = scores.masked_fill(future.repeat(groups, 1), float("-inf"))  # rows ordered (j, t)
+    probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+    out = torch.matmul(probs, v.permute(1, 0, 2))  # [Hkv, g*Tq, D]
+    # back to [Tq, Hq, D]
+    return out.view(num_kv_heads, groups, Tq, D).permute(2, 0, 1, 3).reshape(Tq, num_heads, D)
+
+
 class Qwen3Attention(nn.Module):
     def __init__(self, cfg: Qwen3Config, layer_idx: int = 0):
         super().__init__()
@@ -111,8 +138,10 @@ class Qwen3Attention(nn.Module):
             # the token's own position, and never again), then attend over everything so far.
             kv_cache.store(self.layer_idx, start_pos, k, v)
             k, v = kv_cache.get(self.layer_idx, start_pos + T)
-
-        out = causal_attention(q, k, v, self.scale)  # [T, Hq, D], non-contiguous
+            out = cached_attention(q, k, v, self.scale)
+        else:
+            # Phase 1 reference path: mirrors HF eager op by op (bit-identical tests).
+            out = causal_attention(q, k, v, self.scale)  # [T, Hq, D], non-contiguous
         return self.o_proj(out.reshape(T, self.num_heads * self.head_dim))
 
 
@@ -148,8 +177,12 @@ class Qwen3Model(nn.Module):
         kv_cache: KVCache | None = None, start_pos: int = 0,
     ) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
-        # cos/sin computed once and shared by all 28 layers.
-        cos, sin = self.rotary_emb(positions, x.dtype)
+        # cos/sin shared by all 28 layers. With a cache (engine path) they are views into the
+        # precomputed table; without one (reference path) they are computed like HF does.
+        if kv_cache is not None and self.rotary_emb.cos_table is not None:
+            cos, sin = self.rotary_emb.table_slice(start_pos, input_ids.shape[0])
+        else:
+            cos, sin = self.rotary_emb(positions, x.dtype)
         for layer in self.layers:
             x = layer(x, cos, sin, kv_cache, start_pos)
         return self.norm(x)
@@ -182,9 +215,10 @@ class Qwen3ForCausalLM(nn.Module):
         With a kv_cache, input_ids are the NEW tokens only, at positions start_pos.. ; the
         cache supplies K/V of positions 0..start_pos-1.
         """
-        if positions is None:
+        if positions is None and kv_cache is None:
             # Positions start at 0 for the first token of the prompt.
             positions = torch.arange(start_pos, start_pos + input_ids.shape[0], device=input_ids.device)
+        # (Engine path: positions come from start_pos and the precomputed RoPE table.)
         hidden = self.model(input_ids, positions, kv_cache, start_pos)
         if last_only:
             hidden = hidden[-1:]

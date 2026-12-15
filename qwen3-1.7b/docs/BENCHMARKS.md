@@ -92,3 +92,4 @@ Target: >= 96.6 tok/s (90%).
 |---|---|---|---|---|---|---|
 | Phase 1 (no cache), from `naive_generate.json` | - | ~16-17 ms (ctx ~87) | ~60 | ~56% | 191.6 ms (ctx 1000) | 3.85 GiB |
 | 1. KV cache (contiguous, 448 MiB) | 16.12 ms | 15.21 ms | 65.8 | 61.3% | 15.44 ms (64.8 tok/s, 62.3%) | 3.68 / 3.80 GiB |
+| 2. Static memory (RoPE table, token stays on GPU, copy-free GQA, no decode mask) | 16.72 ms | 14.15 ms | 70.7 | 65.9% | 14.26 ms (70.1 tok/s, 67.4%) | 3.68 / 3.80 GiB |
