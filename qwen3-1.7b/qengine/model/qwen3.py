@@ -25,7 +25,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from qengine.cache.kv_cache import KVCache
-from qengine.config import Qwen3Config
+from qengine.config import EngineConfig, Qwen3Config
 from qengine.model.layers import LMHead, RMSNorm, RotaryEmbedding, SwiGLUMLP, VocabEmbedding, apply_rope
 from qengine.model.loader import LoadReport, load_weights
 
@@ -99,9 +99,11 @@ def cached_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: f
 
 
 class Qwen3Attention(nn.Module):
-    def __init__(self, cfg: Qwen3Config, layer_idx: int = 0):
+    def __init__(self, cfg: Qwen3Config, layer_idx: int = 0, engine: EngineConfig | None = None):
         super().__init__()
         self.layer_idx = layer_idx  # which slab of the KV cache this layer owns
+        self.fused = engine is not None and engine.fuse_weights
+        self.q_size, self.kv_size = cfg.q_size, cfg.kv_size
         self.num_heads = cfg.num_attention_heads
         self.num_kv_heads = cfg.num_key_value_heads
         self.head_dim = cfg.head_dim
@@ -109,9 +111,13 @@ class Qwen3Attention(nn.Module):
         # 128 ** -0.5 in the last bit of the Python float (...843 vs ...845).
         self.scale = cfg.head_dim ** -0.5
         h = cfg.hidden_size
-        self.q_proj = nn.Linear(h, cfg.q_size, bias=False)
-        self.k_proj = nn.Linear(h, cfg.kv_size, bias=False)
-        self.v_proj = nn.Linear(h, cfg.kv_size, bias=False)
+        if self.fused:
+            # Rows: [0, q_size) = q_proj, then k_proj, then v_proj (Qwen3-1.7B: 2048+1024+1024).
+            self.qkv_proj = nn.Linear(h, cfg.q_size + 2 * cfg.kv_size, bias=False)
+        else:
+            self.q_proj = nn.Linear(h, cfg.q_size, bias=False)
+            self.k_proj = nn.Linear(h, cfg.kv_size, bias=False)
+            self.v_proj = nn.Linear(h, cfg.kv_size, bias=False)
         self.o_proj = nn.Linear(cfg.q_size, h, bias=False)
         # QK-Norm (new in Qwen3): an RMSNorm over each head's 128 numbers, with ONE [head_dim]
         # weight shared by all heads. Keeps q.k from growing huge, which stabilizes training.
@@ -123,10 +129,19 @@ class Qwen3Attention(nn.Module):
         kv_cache: KVCache | None = None, start_pos: int = 0,
     ) -> torch.Tensor:
         T = x.shape[0]
-        # Linear outputs are fresh, contiguous tensors, so view is safe here.
-        q = self.q_proj(x).view(T, self.num_heads, self.head_dim)
-        k = self.k_proj(x).view(T, self.num_kv_heads, self.head_dim)
-        v = self.v_proj(x).view(T, self.num_kv_heads, self.head_dim)
+        if self.fused:
+            q, k, v = self.qkv_proj(x).split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            # split() returns NON-contiguous views (row stride 4096, not 2048). view() is still
+            # legal here because it only splits the last dimension, which is contiguous
+            # (stride 1); merging or reordering dimensions would need reshape (pitfall 12).
+            q = q.view(T, self.num_heads, self.head_dim)
+            k = k.view(T, self.num_kv_heads, self.head_dim)
+            v = v.view(T, self.num_kv_heads, self.head_dim)
+        else:
+            # Linear outputs are fresh, contiguous tensors, so view is safe here.
+            q = self.q_proj(x).view(T, self.num_heads, self.head_dim)
+            k = self.k_proj(x).view(T, self.num_kv_heads, self.head_dim)
+            v = self.v_proj(x).view(T, self.num_kv_heads, self.head_dim)
 
         # Order matters: QK-Norm first, RoPE second (as in HF). Normalizing after RoPE would
         # give different numbers.
@@ -146,12 +161,13 @@ class Qwen3Attention(nn.Module):
 
 
 class Qwen3DecoderLayer(nn.Module):
-    def __init__(self, cfg: Qwen3Config, layer_idx: int = 0):
+    def __init__(self, cfg: Qwen3Config, layer_idx: int = 0, engine: EngineConfig | None = None):
         super().__init__()
+        fused = engine is not None and engine.fuse_weights
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-        self.self_attn = Qwen3Attention(cfg, layer_idx)
+        self.self_attn = Qwen3Attention(cfg, layer_idx, engine)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-        self.mlp = SwiGLUMLP(cfg.hidden_size, cfg.intermediate_size)
+        self.mlp = SwiGLUMLP(cfg.hidden_size, cfg.intermediate_size, fused)
 
     def forward(
         self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
@@ -165,10 +181,10 @@ class Qwen3DecoderLayer(nn.Module):
 
 
 class Qwen3Model(nn.Module):
-    def __init__(self, cfg: Qwen3Config):
+    def __init__(self, cfg: Qwen3Config, engine: EngineConfig | None = None):
         super().__init__()
         self.embed_tokens = VocabEmbedding(cfg.vocab_size, cfg.hidden_size)
-        self.layers = nn.ModuleList(Qwen3DecoderLayer(cfg, i) for i in range(cfg.num_hidden_layers))
+        self.layers = nn.ModuleList(Qwen3DecoderLayer(cfg, i, engine) for i in range(cfg.num_hidden_layers))
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.rotary_emb = RotaryEmbedding(cfg.head_dim, cfg.rope_theta)
 
@@ -189,12 +205,31 @@ class Qwen3Model(nn.Module):
 
 
 class Qwen3ForCausalLM(nn.Module):
-    def __init__(self, cfg: Qwen3Config):
+    def __init__(self, cfg: Qwen3Config, engine: EngineConfig | None = None):
         super().__init__()
         self.cfg = cfg
-        self.model = Qwen3Model(cfg)
+        self.engine = engine  # None = phase 1 reference model
+        self.model = Qwen3Model(cfg, engine)
         self.lm_head = LMHead(cfg.vocab_size, cfg.hidden_size)
         self.tie_weights()
+
+    def checkpoint_map(self) -> dict[str, tuple[str, int]]:
+        """Checkpoint tensor name -> (our parameter name, first row) for the strict loader."""
+        cfg = self.cfg
+        mapping = {}
+        for name, _ in self.named_parameters():
+            if ".qkv_proj." in name:
+                prefix = name.replace("qkv_proj.weight", "")
+                mapping[prefix + "q_proj.weight"] = (name, 0)
+                mapping[prefix + "k_proj.weight"] = (name, cfg.q_size)
+                mapping[prefix + "v_proj.weight"] = (name, cfg.q_size + cfg.kv_size)
+            elif ".gate_up_proj." in name:
+                prefix = name.replace("gate_up_proj.weight", "")
+                mapping[prefix + "gate_proj.weight"] = (name, 0)
+                mapping[prefix + "up_proj.weight"] = (name, cfg.intermediate_size)
+            else:
+                mapping[name] = (name, 0)
+        return mapping
 
     def tie_weights(self) -> None:
         if self.cfg.tie_word_embeddings:
@@ -226,7 +261,8 @@ class Qwen3ForCausalLM(nn.Module):
 
 
 def build_model(
-    model_dir: str | Path, device: str | torch.device = "cuda", dtype: torch.dtype = torch.bfloat16
+    model_dir: str | Path, device: str | torch.device = "cuda", dtype: torch.dtype = torch.bfloat16,
+    engine: EngineConfig | None = None,
 ) -> tuple[Qwen3ForCausalLM, LoadReport]:
     """Create the model with no wasted work, then fill it from the checkpoint.
 
@@ -241,7 +277,7 @@ def build_model(
     """
     cfg = Qwen3Config.from_model_dir(model_dir)
     with torch.device("meta"):
-        model = Qwen3ForCausalLM(cfg)
+        model = Qwen3ForCausalLM(cfg, engine)
     if cfg.tie_word_embeddings:
         model.lm_head.weight = None  # no allocation for the shared matrix's second name
     model = model.to(dtype=dtype).to_empty(device=device)

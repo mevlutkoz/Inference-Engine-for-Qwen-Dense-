@@ -186,3 +186,63 @@ def test_real_checkpoint_names_and_shapes(model_dir):
             sl = f.get_slice(name)
             assert tuple(sl.get_shape()) == expected[name], name
             assert sl.get_dtype() == "BF16", name
+
+
+# ---- packed parameters (phase 2 fused qkv_proj / gate_up_proj) ----
+
+class PackedLM(TinyLM):
+    """Packs two checkpoint tensors into one parameter via checkpoint_map, like qkv_proj."""
+
+    def __init__(self, offsets=(0, V)):
+        super().__init__(tied=True)
+        self.packed = nn.Parameter(torch.empty(2 * V, H))
+        self.offsets = offsets
+
+    def checkpoint_map(self):
+        return {
+            "model.embed_tokens.weight": ("model.embed_tokens.weight", 0),
+            "model.norm.weight": ("model.norm.weight", 0),
+            "a.weight": ("packed", self.offsets[0]),
+            "b.weight": ("packed", self.offsets[1]),
+        }
+
+
+def _packed_tensors():
+    t = _tensors()
+    t["a.weight"] = torch.randn(V, H).to(torch.bfloat16)
+    t["b.weight"] = torch.randn(V, H).to(torch.bfloat16)
+    return t
+
+
+def test_packed_rows_land_in_place(tmp_path):
+    t = _packed_tensors()
+    m = PackedLM().to("cuda", torch.bfloat16)
+    load_weights(m, _save(tmp_path, t), tie_word_embeddings=True)
+    assert torch.equal(m.packed.cpu(), torch.cat([t["a.weight"], t["b.weight"]]))
+
+
+@pytest.mark.parametrize("offsets,match", [((0, V - 1), "overlap"), ((0, V + 1), "fit|not loaded"), ((1, V), "not loaded")])
+def test_packed_gap_or_overlap_raises(tmp_path, offsets, match):
+    with pytest.raises(WeightLoadError, match=match):
+        load_weights(PackedLM(offsets).to("cuda", torch.bfloat16), _save(tmp_path, _packed_tensors()), True)
+
+
+def test_real_fused_model_equals_checkpoint_concat():
+    from qengine.config import EngineConfig
+    from qengine.model.qwen3 import build_model
+
+    model, _ = build_model("models/Qwen3-1.7B", "cuda", torch.bfloat16, engine=EngineConfig())
+    files = checkpoint_files("models/Qwen3-1.7B")
+    for layer in (0, 27):
+        p = f"model.layers.{layer}."
+        parts = {}
+        for n in ("q_proj", "k_proj", "v_proj", "gate_proj", "up_proj"):
+            full = p + ("self_attn." if n[0] in "qkv" else "mlp.") + n + ".weight"
+            with safe_open(files[full], framework="pt") as f:
+                parts[n] = f.get_tensor(full)
+        attn = model.get_submodule(p + "self_attn")
+        mlp = model.get_submodule(p + "mlp")
+        assert torch.equal(attn.qkv_proj.weight.cpu(), torch.cat([parts["q_proj"], parts["k_proj"], parts["v_proj"]]))
+        assert torch.equal(mlp.gate_up_proj.weight.cpu(), torch.cat([parts["gate_proj"], parts["up_proj"]]))
+    del model
+    torch.cuda.empty_cache()

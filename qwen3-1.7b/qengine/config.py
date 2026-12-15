@@ -98,3 +98,12 @@ def _check_supported(raw: dict) -> None:
         raise UnsupportedConfigError("sliding-window attention is not supported")
     if "head_dim" not in raw:
         raise UnsupportedConfigError("config.json must state head_dim explicitly")
+
+
+@dataclass(frozen=True)
+class EngineConfig:
+    """Engine-side switches (phase 2+). Each optimization can be turned off on its own, so its
+    effect can be measured and a bug can be bisected. `None` instead of an EngineConfig means
+    the phase 1 reference model, which mirrors HF op by op."""
+
+    fuse_weights: bool = True  # one qkv_proj and one gate_up_proj GEMM instead of 3 and 2

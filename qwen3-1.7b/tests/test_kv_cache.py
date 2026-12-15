@@ -1,4 +1,6 @@
-"""KV cache + prefill/decode split (phase 2, sub-step 1).
+"""The engine model (KV cache + every enabled EngineConfig optimization) vs the phase 1
+reference model (engine=None, mirrors HF). Started in phase 2 sub-step 1 (KV cache); every
+later sub-step re-runs it with the new default EngineConfig.
 
 Tolerances (fixed in docs/phase-2-plan.md):
   * 0.6B fp32 (TF32 off): cached decode logits vs full recompute: max abs diff <= 1e-3,
@@ -13,7 +15,7 @@ import pytest
 import torch
 
 from qengine.cache.kv_cache import KVCache
-from qengine.config import Qwen3Config
+from qengine.config import EngineConfig, Qwen3Config
 from qengine.engine.generate import generate
 from qengine.engine.naive_generate import greedy_generate
 from qengine.model.compare import first_divergence, hf_fp32_last_logits, near_tie_verdict, strict_fp32
@@ -88,23 +90,21 @@ def test_fp32_cached_logits_match_recompute(tok, prompt):
     ids = _prompts(tok)[prompt]
     steps = 30
     with strict_fp32():
-        model, _ = build_model(M06, "cuda", torch.float32)
+        model, _ = build_model(M06, "cuda", torch.float32, engine=EngineConfig())
+        reference, _ = build_model(M06, "cuda", torch.float32)  # 0.6B fp32: both fit (2 x 2.4 GB)
         cache = KVCache(model.cfg, 2048, "cuda", torch.float32)
         res = generate(model, cache, ids, steps, tok.eos_token_ids, ignore_eos=True, keep_logits=True)
         with torch.no_grad():
-            # Prefill through the cache runs the same ops on the same shapes: bit-identical.
-            full_prefill = model(torch.tensor(ids, device="cuda"), last_only=True)[0].float().cpu()
-            assert torch.equal(res.step_logits[0], full_prefill)
             worst = 0.0
-            for i in range(1, steps):
+            for i in range(steps):  # step 0 = prefill
                 seq = torch.tensor(ids + res.tokens[:i], device="cuda")
-                ref = model(seq, last_only=True)[0].float().cpu()
+                ref = reference(seq, last_only=True)[0].float().cpu()
                 diff = (res.step_logits[i] - ref).abs().max().item()
                 worst = max(worst, diff)
                 assert diff <= 1e-3, f"step {i}: {diff}"
                 assert res.step_logits[i].argmax() == ref.argmax(), f"step {i}"
     print(f"\n{prompt}: worst cached-vs-recompute logit diff over {steps} steps = {worst:.2e}")
-    del model, cache
+    del model, reference, cache
     _free()
 
 
@@ -114,13 +114,17 @@ def test_fp32_cached_logits_match_recompute(tok, prompt):
 def bf16_runs(tok):
     prompts = _prompts(tok)
     lengths = {k: 50 for k in prompts} | {"chat_thinking": 200}
-    model, _ = build_model(M17, "cuda", torch.bfloat16)
+    # Engine and reference loaded one after another (2 x 3.4 GB + cache would be too tight).
+    model, _ = build_model(M17, "cuda", torch.bfloat16, engine=EngineConfig())
     cache = KVCache(model.cfg, 4096, "cuda", torch.bfloat16)
     torch.cuda.reset_peak_memory_stats()
     cached = {k: generate(model, cache, p, lengths[k], tok.eos_token_ids, keep_logits=True) for k, p in prompts.items()}
     peak = torch.cuda.max_memory_allocated()
-    ref = {k: greedy_generate(model, p, lengths[k], tok.eos_token_ids, keep_logits=True) for k, p in prompts.items()}
     del model, cache
+    _free()
+    model, _ = build_model(M17, "cuda", torch.bfloat16)
+    ref = {k: greedy_generate(model, p, lengths[k], tok.eos_token_ids, keep_logits=True) for k, p in prompts.items()}
+    del model
     _free()
     print(f"\npeak VRAM (cached runs) {peak / 2**30:.2f} GiB")
     keys = [k for k in prompts if first_divergence(cached[k].tokens, ref[k].tokens) is not None]

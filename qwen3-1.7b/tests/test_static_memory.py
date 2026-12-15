@@ -13,7 +13,7 @@ import torch
 from torch.profiler import ProfilerActivity, profile
 
 from qengine.cache.kv_cache import KVCache
-from qengine.config import Qwen3Config
+from qengine.config import EngineConfig, Qwen3Config
 from qengine.engine.generate import generate
 from qengine.model.compare import strict_fp32
 from qengine.model.layers import RotaryEmbedding
@@ -60,7 +60,7 @@ def test_cached_attention_gqa_order():
 
 @pytest.fixture(scope="module")
 def engine():
-    model, _ = build_model(M17, "cuda", torch.bfloat16)
+    model, _ = build_model(M17, "cuda", torch.bfloat16, engine=EngineConfig())
     cache = KVCache(model.cfg, 4096, "cuda", torch.bfloat16)
     yield model, cache
     del model, cache

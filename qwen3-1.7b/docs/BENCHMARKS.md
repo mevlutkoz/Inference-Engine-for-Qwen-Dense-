@@ -93,3 +93,27 @@ Target: >= 96.6 tok/s (90%).
 | Phase 1 (no cache), from `naive_generate.json` | - | ~16-17 ms (ctx ~87) | ~60 | ~56% | 191.6 ms (ctx 1000) | 3.85 GiB |
 | 1. KV cache (contiguous, 448 MiB) | 16.12 ms | 15.21 ms | 65.8 | 61.3% | 15.44 ms (64.8 tok/s, 62.3%) | 3.68 / 3.80 GiB |
 | 2. Static memory (RoPE table, token stays on GPU, copy-free GQA, no decode mask) | 16.72 ms | 14.15 ms | 70.7 | 65.9% | 14.26 ms (70.1 tok/s, 67.4%) | 3.68 / 3.80 GiB |
+| 3. Fused qkv_proj + gate_up_proj (single run) | 16.70 ms | 14.46 ms | 69.2 | 64.5% | 14.11 ms (70.9 tok/s, 68.1%) | 3.68 / 3.80 GiB |
+
+**Run-to-run noise.** Separate runs of the same code differ by up to ~0.3 ms TPOT (GPU clock and
+temperature). Sub-step 3's single run looked *slower* than sub-step 2 (14.46 vs 14.15 ms); an
+interleaved A/B in the same session (`--disable fuse_weights`, 2 rounds) shows the real effect:
+fused **13.57 / 13.83 ms** vs unfused **14.03 / 14.38 ms**, i.e. **-0.5 ms (-3.6%)**. From now on
+each sub-step's contribution is measured with interleaved A/B runs.
+
+**GEMV efficiency at bs=1** (one bf16 matrix-vector product, 28 distinct weights so reads come
+from VRAM, 20 reps, median; roofline 370.2 GB/s):
+
+| Shape (rows x cols) | Time | Achieved | % of roofline |
+|---|---|---|---|
+| q 2048 x 2048 | 26.1 us | 321.6 GB/s | 87% |
+| k / v 1024 x 2048 | 14.3 us | 293.8 GB/s | 79% |
+| **qkv fused 4096 x 2048** | 50.6 us | 331.6 GB/s | 90% |
+| o 2048 x 2048 | 24.7 us | 339.4 GB/s | 92% |
+| gate / up 6144 x 2048 | 70.4 us | 357.3 GB/s | 97% |
+| **gate_up fused 12288 x 2048** | 138.8 us | 362.7 GB/s | 98% |
+| down 2048 x 6144 | 74.7 us | 337.0 GB/s | 91% |
+
+Fusing helps small matrices most (k/v reach only 79%). The weight GEMVs are already near the
+roofline: the remaining gap to the ceiling (13.7 ms step vs 9.3 ms of weight reads) is small ops
+and kernel launches, the target of sub-steps 5 and 6.

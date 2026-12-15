@@ -85,9 +85,19 @@ def load_weights(model: nn.Module, model_dir: str | Path, tie_word_embeddings: b
     if persistent:
         raise WeightLoadError(f"model has persistent buffers the loader does not fill: {persistent}")
 
+    # Where each checkpoint tensor goes: name -> (parameter name, first row). Identity unless the
+    # model packs several checkpoint tensors into one parameter (fused qkv_proj / gate_up_proj):
+    #   q_proj.weight -> (qkv_proj.weight, 0), k_proj.weight -> (qkv_proj.weight, q_size), ...
+    mapping: dict[str, tuple[str, int]] = (
+        model.checkpoint_map() if hasattr(model, "checkpoint_map") else {n: (n, 0) for n in params}
+    )
+    unknown = sorted({p for p, _ in mapping.values()} - set(params))
+    if unknown:
+        raise WeightLoadError(f"checkpoint_map targets unknown parameters: {unknown[:5]}")
+
     files = checkpoint_files(model_dir)
     file_names = set(files)
-    expected = set(params)
+    expected = set(mapping)
     # When tied, lm_head.weight in the file is allowed but handled separately.
     extra_tied = {LM_HEAD_NAME} if tied and LM_HEAD_NAME in file_names else set()
 
@@ -105,23 +115,41 @@ def load_weights(model: nn.Module, model_dir: str | Path, tie_word_embeddings: b
         by_file.setdefault(files[name], []).append(name)
 
     num_bytes = 0
+    filled: dict[str, list[tuple[int, int]]] = {n: [] for n in params}  # row ranges written
     for path, names in by_file.items():
         with safe_open(path, framework="pt", device="cpu") as f:
             for name in names:
-                param = params[name]
+                pname, row0 = mapping[name]
+                param = params[pname]
                 src = f.get_tensor(name)  # mmap-backed CPU tensor, file dtype
-                if tuple(src.shape) != tuple(param.shape):
+                rows = src.shape[0] if src.dim() > 0 else 0
+                if tuple(src.shape[1:]) != tuple(param.shape[1:]) or row0 + rows > param.shape[0]:
                     raise WeightLoadError(
-                        f"{name}: shape {tuple(src.shape)} in file vs {tuple(param.shape)} in model"
+                        f"{name}: shape {tuple(src.shape)} at row {row0} does not fit "
+                        f"{pname} {tuple(param.shape)}"
                     )
+                dst = param[row0 : row0 + rows]  # a view: writes land in the parameter
                 if src.dtype == param.dtype:
                     # Direct host -> device copy into the parameter: no temporary GPU tensor.
-                    param.copy_(src)
+                    dst.copy_(src)
                 else:
                     # fp32 test mode: move in the file dtype (2 bytes/elem over PCIe), cast on
                     # the GPU. Costs one temporary tensor, only in this mode.
-                    param.copy_(src.to(param.device))
+                    dst.copy_(src.to(param.device))
+                filled[pname].append((row0, row0 + rows))
                 num_bytes += src.numel() * src.element_size()
+
+    # Every row of every parameter written exactly once: no gap (random rows left) and no
+    # overlap (two checkpoint tensors fighting over the same rows).
+    for pname, ranges in filled.items():
+        ranges.sort()
+        pos = 0
+        for a, b in ranges:
+            if a != pos:
+                raise WeightLoadError(f"{pname}: rows {pos}..{a} {'overlap' if a < pos else 'not loaded'}")
+            pos = b
+        if pos != params[pname].shape[0]:
+            raise WeightLoadError(f"{pname}: rows {pos}..{params[pname].shape[0]} not loaded")
 
     tied_checked = False
     if extra_tied:

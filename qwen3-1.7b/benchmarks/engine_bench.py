@@ -25,6 +25,7 @@ from ceiling import bytes_per_decode_token  # noqa: E402
 from common import env_snapshot, median  # noqa: E402
 
 from qengine.cache.kv_cache import KVCache  # noqa: E402
+from qengine.config import EngineConfig  # noqa: E402
 from qengine.engine.generate import generate  # noqa: E402
 from qengine.model.qwen3 import build_model  # noqa: E402
 from qengine.tokenizer import Qwen3Tokenizer  # noqa: E402
@@ -48,6 +49,7 @@ def main() -> None:
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--max-len", type=int, default=4096)
     ap.add_argument("--long", action="store_true", help="~1000-token prompt (project CLAUDE.md)")
+    ap.add_argument("--disable", nargs="*", default=[], help="EngineConfig flags to turn off (A/B tests)")
     args = ap.parse_args()
     assert args.reps >= 5
 
@@ -59,7 +61,8 @@ def main() -> None:
         content = doc + "\n\nSummarize the text above in three sentences."
     prompt = tok.encode_chat([{"role": "user", "content": content}], enable_thinking=False)
 
-    model, _ = build_model(model_dir, "cuda", torch.bfloat16)
+    model, _ = build_model(model_dir, "cuda", torch.bfloat16, engine=EngineConfig(**{f: False for f in args.disable}))
+    print(f"engine: {model.engine}")
     cache = KVCache(model.cfg, args.max_len, "cuda", torch.bfloat16)
     run = lambda n: generate(model, cache, prompt, n, tok.eos_token_ids, ignore_eos=True)  # noqa: E731
 
