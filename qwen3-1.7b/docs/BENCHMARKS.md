@@ -52,3 +52,29 @@ bf16, SDPA, greedy, batch size 1, chat template (thinking off), prompt 23 tokens
 
 Weights in VRAM: 3.44 GB (HF also shares the tied matrix). Compile verified: first call 15.1 s,
 next 0.2 s, 1 Dynamo graph.
+
+---
+
+## Phase 1 (2026-12-15): reference model, cache-less greedy loop
+
+Power profile: **balanced**. Raw: `benchmarks/results/naive_generate.json` (`benchmarks/naive_generate.py`).
+
+Qwen3-1.7B, bf16, our plain PyTorch model, batch size 1, **no KV cache** (each step = full forward
+over the whole context, LM head on the last position only). One step timed with CUDA events,
+3 warmups, 7 reps, median. Ceiling 107.6 tok/s (phase 0, context 0).
+
+| Context | ms / step | tok/s | % of ceiling |
+|---|---|---|---|
+| 1 | 16.17 | 61.85 | 57.5% |
+| 20 | 16.27 | 61.47 | 57.1% |
+| 100 | 20.25 | 49.39 | 45.9% |
+| 500 | 75.71 | 13.21 | 12.3% |
+| 1000 | 191.60 | 5.22 | 4.9% |
+| 2000 | 509.74 | 1.96 | 1.8% |
+
+Peak VRAM 3.85 GiB (weights 3.205 GiB + activations at context 2000). Load: 310 tensors, 3.44 GB,
+0.3 s with a warm page cache; load-time peak = weights + 0.06 GiB.
+
+Correctness (no speed): bit-identical to HF eager for per-layer outputs and logits (0.6B fp32,
+1.7B bf16, 1 / 26 / 1000 tokens) and for 50 greedy tokens vs HF without cache; vs HF with cache,
+two proven near-ties. Details in `docs/phase-1.md`.

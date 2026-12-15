@@ -1,6 +1,6 @@
 # Phase 1 plan: reference model (the correctness foundation)
 
-Status: **approved** (2026-12-12)
+Status: **approved** (2026-12-12), **completed** (2026-12-15)
 
 ## 1. What will we do in this phase?
 
