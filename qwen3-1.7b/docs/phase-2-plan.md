@@ -136,3 +136,53 @@ measured against fp32, FlashInfer's error is <= 9.0e-3 on every shape while our 
 (which, like HF eager, rounds the softmax probabilities to bf16 before P@V) errs up to 2.0e-2.
 The test now uses the fp32 reference as phase 0 did (tolerance unchanged) and additionally
 requires FlashInfer's error to be no larger than our bf16 path's.
+
+## 9. Progress and handoff (updated 2026-12-15, after sub-step 4)
+
+Read this section first when resuming phase 2 in a new session.
+
+| Sub-step | Status | Commit | Standard run (23-tok prompt) |
+|---|---|---|---|
+| 1. KV cache + prefill/decode + `engine_bench.py` | done | 60030c5 | 65.8 tok/s (61.3%) |
+| 2. Static memory | done | d8fae05 | 70.7 tok/s (65.9%) |
+| 3. Fused qkv / gate_up + `EngineConfig` + packed loader | done | ecbeae2 | A/B -0.5 ms TPOT |
+| 4. FlashInfer prefill + decode | done | 57940db | **85.1 tok/s (79.4%)**, TPOT 11.75 ms |
+| 5. Fused kernels (torch.compile vs FlashInfer vs own Triton) | **next** | | |
+| 6. CUDA graph for decode (+ nsys before/after) | todo | | |
+| 7. Profiling, docs/phase-2.md, demo, questions | todo | | |
+
+Target: >= 96.6 tok/s (TPOT <= 10.35 ms). Weight reads alone take 9.3 ms; GEMVs already run at
+87-98% of the roofline, so the remaining ~2.4 ms is small ops + launch overhead.
+
+How things work now (so nothing has to be rediscovered):
+- `build_model(dir, device, dtype, engine=None)` = phase 1 reference (mirrors HF, bit-identical
+  tests). `engine=EngineConfig()` = engine path; every optimization is a flag in
+  `qengine/config.py::EngineConfig` (`fuse_weights`, `attention_backend`). New optimizations of
+  sub-steps 5-6 get their own flag, default on.
+- Engine correctness = `tests/test_kv_cache.py` (engine vs reference: 0.6B fp32 with the torch
+  attention backend, bound 1e-3; 1.7B bf16 greedy with the near-tie rule; models loaded one after
+  another). Every sub-step must keep it green. Near-tie helpers: `qengine/model/compare.py`.
+- Speed: `benchmarks/engine_bench.py --label <name> [--long] [--disable <flag>] [--attention x]`.
+  Contributions are measured with **interleaved A/B runs** in one session (separate runs drift by
+  ~0.3 ms). Run each benchmark invocation as its own command: a loop of 8 runs exceeds the
+  2-minute tool timeout.
+- Results table + A/B notes: `docs/BENCHMARKS.md` (phase 2 section). Plan deviations: section 8.
+
+Sub-step 5 plan details:
+- Per layer today: residual add + RMSNorm = ~7 torch kernels (twice per layer), QK-Norm + RoPE =
+  ~12, SiLU x mul = 2. Measured ~1680 kernels / ~1750 allocations per decode step (eager).
+- Compare (a) `torch.compile` on the layer pieces, (b) FlashInfer `norm.fused_add_rmsnorm`,
+  `norm.fused_qk_rmsnorm_rope` (check its RoPE layout = NeoX and cos/sin source), `activation.silu_and_mul`,
+  (c) our Triton fused residual-add + RMSNorm. Tolerance: every element within 1 bf16 step of the
+  torch result (plan section 6). Mind HF's cast order (fp32 math, cast, then weight multiply) and
+  that fused add+norm also returns the new residual in bf16.
+
+Known issue for sub-step 6: `single_decode_with_kv_cache` takes a cache slice whose length grows
+every step, which a CUDA graph cannot capture (fixed shapes/addresses). Likely solution: FlashInfer's
+graph-capable paged decode wrapper over the contiguous cache (pages = consecutive blocks) or a
+fixed-shape plan; decide by measurement in sub-step 6. The literal "zero allocator calls over 100
+decode steps" criterion is tested there (graph replay).
+
+Environment notes: the user's shell has another virtualenv active (`VIRTUAL_ENV=~/ai/.venv`);
+`uv run` ignores it, but `uv pip freeze` needs `--python .venv/bin/python`. FlashInfer JIT-builds
+new kernels on first use (prints "Building JIT module"; minutes the first time, cached after).
