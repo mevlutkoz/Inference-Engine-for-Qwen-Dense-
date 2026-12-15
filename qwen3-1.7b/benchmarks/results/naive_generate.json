@@ -1,0 +1,53 @@
+{
+  "rows": [
+    {
+      "context": 1,
+      "step_ms_median": 16.168575286865234,
+      "tok_s": 61.8483683477272,
+      "pct_of_ceiling": 57.479896233947215
+    },
+    {
+      "context": 20,
+      "step_ms_median": 16.269088745117188,
+      "tok_s": 61.46625761692573,
+      "pct_of_ceiling": 57.124774736919825
+    },
+    {
+      "context": 100,
+      "step_ms_median": 20.245407104492188,
+      "tok_s": 49.39391906711094,
+      "pct_of_ceiling": 45.905129244526904
+    },
+    {
+      "context": 500,
+      "step_ms_median": 75.70783996582031,
+      "tok_s": 13.208671657406528,
+      "pct_of_ceiling": 12.275717153723539
+    },
+    {
+      "context": 1000,
+      "step_ms_median": 191.60000610351562,
+      "tok_s": 5.2192065143240685,
+      "pct_of_ceiling": 4.850563675022369
+    },
+    {
+      "context": 2000,
+      "step_ms_median": 509.7379150390625,
+      "tok_s": 1.961792463335531,
+      "pct_of_ceiling": 1.823227196408486
+    }
+  ],
+  "peak_vram_gib": 3.8528599739074707,
+  "env": {
+    "date": "2026-12-15T18:40:11",
+    "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "torch": "2.15.0+cu132",
+    "cuda_runtime": "13.2",
+    "power_profile": "balanced",
+    "driver": "595.99.02",
+    "gpu_power_limit_w": "55.00",
+    "gpu_temp_c": "59",
+    "sm_clock_mhz": "1785",
+    "mem_clock_mhz": "9001"
+  }
+}

@@ -83,7 +83,7 @@ turned into tests from the start (mapping in section 7).
 | Per-layer hidden states | 0.6B fp32 (TF32 off, HF eager) | max abs diff <= 1e-4 x max abs value of that layer |
 | Final logits | 0.6B fp32 | max abs diff <= 1e-3; argmax identical at every position |
 | Final logits | 1.7B bf16 | argmax identical at every position, except positions reported as near-ties (top-2 gap below bf16 resolution); max abs diff reported |
-| Greedy, 50 tokens | 1.7B bf16 vs HF eager bf16 | identical, or first divergence proven to be a near-tie that matches in fp32 |
+| Greedy, 50 tokens | 1.7B bf16 vs HF eager bf16 (no cache and cached) | identical, or first divergence proven to be a near-tie (definition below) |
 | Chat template | all four cases | string identical to HF `apply_chat_template` |
 | Full suite | all | `uv run pytest` green, phase 0 tests included |
 
@@ -129,3 +129,18 @@ In bf16 (8-bit mantissa) exact logit equality is not a meaningful criterion; the
 | 0.6B fp32: ours + HF | ~2.4 GB + ~2.4 GB (tied, unique params ~0.6 B) | yes |
 | 1.7B fp32: ours + HF | ~6.9 GB + ~6.9 GB | **no** -> fp32 tests use 0.6B only |
 | 1.7B bf16: ours + HF | 3.44 + 3.44 GB + activations (fp32 logits of 1000 tokens = 0.6 GB) | too tight -> load one model, run, move results to CPU, free, load the other |
+
+## 9. Change log
+
+**2026-12-15: near-tie definition made precise (sub-step 6).** The plan said "a near-tie that
+matches in fp32" without a number. The first implementation used "fp32 gap <= one bf16 step"; it
+failed on one prompt (chat_thinking, step 31 vs HF *cached*): in our bf16 run the two candidates
+are exactly tied (38.75 = 38.75), HF cached has them one step apart, fp32 has them 0.329 apart,
+while the measured bf16-vs-fp32 logit error at that position is up to 0.396 (median 0.106 over
+the fp32 top-50 tokens). One bf16 step is the rounding of a single number, not the error
+accumulated through 28 layers, so that bound was physically wrong. Final definition (user
+delegated the decision): a divergence is a near-tie if (1) the reference's bf16 top-2 gap is
+within one bf16 step AND (2) the fp32 gap between the two competing tokens is smaller than the
+bf16 error measured at that same position. This is stricter than vLLM's `check_logprobs_close`
+(each side's token only needs to be in the other's top-k). Our output vs HF *without* cache is
+still required to be identical, and is.

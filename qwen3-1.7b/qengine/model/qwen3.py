@@ -147,12 +147,22 @@ class Qwen3ForCausalLM(nn.Module):
             self.lm_head.weight = self.model.embed_tokens.weight
 
     @torch.no_grad()
-    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor | None = None) -> torch.Tensor:
-        """input_ids: [T] int64. Returns logits [T, vocab_size] in the model dtype."""
+    def forward(
+        self, input_ids: torch.Tensor, positions: torch.Tensor | None = None, last_only: bool = False
+    ) -> torch.Tensor:
+        """input_ids: [T] int64. Returns logits [T, vocab_size] in the model dtype.
+
+        last_only=True scores only the last position (all generation needs): [1, vocab_size].
+        Saves T x 151936 logits (0.3 GB at T=1000 in bf16) and matches HF generate, which
+        uses logits_to_keep=1; the LM head matmul then has the same shape on both sides.
+        """
         if positions is None:
             # Positions start at 0 for the first token of the prompt.
             positions = torch.arange(input_ids.shape[0], device=input_ids.device)
-        return self.lm_head(self.model(input_ids, positions))
+        hidden = self.model(input_ids, positions)
+        if last_only:
+            hidden = hidden[-1:]
+        return self.lm_head(hidden)
 
 
 def build_model(
