@@ -90,7 +90,9 @@ def test_fp32_cached_logits_match_recompute(tok, prompt):
     ids = _prompts(tok)[prompt]
     steps = 30
     with strict_fp32():
-        model, _ = build_model(M06, "cuda", torch.float32, engine=EngineConfig())
+        # FlashInfer has no fp32 kernels: the fp32 check runs every other engine option with
+        # the torch attention backend; FlashInfer is covered in bf16 below and in test_attention_backends.
+        model, _ = build_model(M06, "cuda", torch.float32, engine=EngineConfig(attention_backend="torch"))
         reference, _ = build_model(M06, "cuda", torch.float32)  # 0.6B fp32: both fit (2 x 2.4 GB)
         cache = KVCache(model.cfg, 2048, "cuda", torch.float32)
         res = generate(model, cache, ids, steps, tok.eos_token_ids, ignore_eos=True, keep_logits=True)

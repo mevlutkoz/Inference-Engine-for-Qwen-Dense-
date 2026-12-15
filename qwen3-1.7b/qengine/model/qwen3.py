@@ -26,6 +26,7 @@ from torch import nn
 
 from qengine.cache.kv_cache import KVCache
 from qengine.config import EngineConfig, Qwen3Config
+from qengine.model.layers.attention import flashinfer_attention
 from qengine.model.layers import LMHead, RMSNorm, RotaryEmbedding, SwiGLUMLP, VocabEmbedding, apply_rope
 from qengine.model.loader import LoadReport, load_weights
 
@@ -103,6 +104,10 @@ class Qwen3Attention(nn.Module):
         super().__init__()
         self.layer_idx = layer_idx  # which slab of the KV cache this layer owns
         self.fused = engine is not None and engine.fuse_weights
+        self.attn_fn = (
+            flashinfer_attention if engine is not None and engine.attention_backend == "flashinfer"
+            else cached_attention
+        )
         self.q_size, self.kv_size = cfg.q_size, cfg.kv_size
         self.num_heads = cfg.num_attention_heads
         self.num_kv_heads = cfg.num_key_value_heads
@@ -153,7 +158,7 @@ class Qwen3Attention(nn.Module):
             # the token's own position, and never again), then attend over everything so far.
             kv_cache.store(self.layer_idx, start_pos, k, v)
             k, v = kv_cache.get(self.layer_idx, start_pos + T)
-            out = cached_attention(q, k, v, self.scale)
+            out = self.attn_fn(q, k, v, self.scale)
         else:
             # Phase 1 reference path: mirrors HF eager op by op (bit-identical tests).
             out = causal_attention(q, k, v, self.scale)  # [T, Hq, D], non-contiguous

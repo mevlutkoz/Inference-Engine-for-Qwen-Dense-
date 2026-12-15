@@ -94,6 +94,7 @@ Target: >= 96.6 tok/s (90%).
 | 1. KV cache (contiguous, 448 MiB) | 16.12 ms | 15.21 ms | 65.8 | 61.3% | 15.44 ms (64.8 tok/s, 62.3%) | 3.68 / 3.80 GiB |
 | 2. Static memory (RoPE table, token stays on GPU, copy-free GQA, no decode mask) | 16.72 ms | 14.15 ms | 70.7 | 65.9% | 14.26 ms (70.1 tok/s, 67.4%) | 3.68 / 3.80 GiB |
 | 3. Fused qkv_proj + gate_up_proj (single run) | 16.70 ms | 14.46 ms | 69.2 | 64.5% | 14.11 ms (70.9 tok/s, 68.1%) | 3.68 / 3.80 GiB |
+| 4. FlashInfer attention (prefill + decode) | 12.56 ms | 11.75 ms | 85.1 | 79.4% | 12.02 ms (83.2 tok/s, 80.0%) | 3.68 / 3.73 GiB |
 
 **Run-to-run noise.** Separate runs of the same code differ by up to ~0.3 ms TPOT (GPU clock and
 temperature). Sub-step 3's single run looked *slower* than sub-step 2 (14.46 vs 14.15 ms); an
@@ -117,3 +118,13 @@ from VRAM, 20 reps, median; roofline 370.2 GB/s):
 Fusing helps small matrices most (k/v reach only 79%). The weight GEMVs are already near the
 roofline: the remaining gap to the ceiling (13.7 ms step vs 9.3 ms of weight reads) is small ops
 and kernel launches, the target of sub-steps 5 and 6.
+
+**Sub-step 4 A/B** (`--attention flashinfer|torch`, interleaved, 2 rounds each):
+
+| Prompt | FlashInfer TTFT / TPOT | torch TTFT / TPOT | Gain |
+|---|---|---|---|
+| 23 tokens | 12.60 / 11.70, 12.65 / 11.71 ms | 16.39 / 13.91, 16.07 / 14.00 ms | TPOT -2.25 ms (-16%), TTFT -3.6 ms |
+| 972 tokens | 104.82 / 12.01, 100.63 / 12.00 ms | 145.11 / 13.82, 149.45 / 13.53 ms | TPOT -1.67 ms, TTFT -44 ms (-30%) |
+
+The decode gain at short context is mostly *fewer kernels* (1 FlashInfer kernel per layer instead
+of ~8 torch ops with their allocations), not attention math: at ctx ~87 the KV read is only ~10 MB.

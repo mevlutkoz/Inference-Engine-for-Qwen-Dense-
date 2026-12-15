@@ -127,3 +127,12 @@ without graphs. Sub-step 2 now guarantees and tests: no host->device copy in dec
 cudaMalloc segment and no memory growth over 100 steps, RoPE table bit-identical, copy-free GQA.
 The original criterion, **allocator counters unchanged across 100 decode steps, is kept
 unchanged and moves to sub-step 6** (CUDA graph replay performs no allocator calls).
+
+**2026-12-15, sub-step 4: FlashInfer test reference made explicit.** The tolerance row says
+"FlashInfer vs torch attention, atol = rtol = 1e-2 (phase 0 FlashInfer test bound)". The phase 0
+test compares against a reference computed in **fp32** from the same bf16 inputs. A first test
+compared against our **bf16** torch path instead and failed on 2 of 9 shapes (1.6e-2 and 2.3e-2):
+measured against fp32, FlashInfer's error is <= 9.0e-3 on every shape while our bf16 torch path
+(which, like HF eager, rounds the softmax probabilities to bf16 before P@V) errs up to 2.0e-2.
+The test now uses the fp32 reference as phase 0 did (tolerance unchanged) and additionally
+requires FlashInfer's error to be no larger than our bf16 path's.
