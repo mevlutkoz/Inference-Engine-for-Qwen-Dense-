@@ -29,58 +29,88 @@ import triton.language as tl
 @triton.jit
 def _qk_norm_rope_kernel(
     qkv_ptr, qw_ptr, kw_ptr, cos_ptr, sin_ptr,
-    stride_tok, stride_cos, n_q_heads, eps, inv_dim,
+    kc_ptr, vc_ptr, pos_ptr,  # KV cache slabs of this layer [max_len, Hkv, D] and positions [T]
+    stride_tok, stride_cos, n_q_heads, n_kv_heads, eps, inv_dim,
     HEAD_DIM: tl.constexpr,
+    WRITE_KV: tl.constexpr,  # also write the new K and V rows into the cache (sub-step 6)
 ):
     tok = tl.program_id(0)
-    head = tl.program_id(1)  # 0..n_q_heads-1 = q heads, then the k heads
+    # 0..Hq-1 = q heads, Hq..Hq+Hkv-1 = k heads, then (WRITE_KV only) v heads.
+    head = tl.program_id(1)
     HALF: tl.constexpr = HEAD_DIM // 2
     offs = tl.arange(0, HALF)
-    base = qkv_ptr + tok * stride_tok + head * HEAD_DIM
-
-    # NeoX pairing: element j rotates with element j + 64, so load the two halves separately.
+    base = qkv_ptr + tok * stride_tok + head * HEAD_DIM  # v heads also follow k heads in qkv
     x1 = tl.load(base + offs)
     x2 = tl.load(base + HALF + offs)
-    dt = x1.dtype
-    f1, f2 = x1.to(tl.float32), x2.to(tl.float32)
 
-    # RMSNorm over the whole head (both halves). torch's mean() multiplies the sum by a fp32
-    # 1/N; a Triton `/` would compile to an approximate division (div.approx.f32).
-    var = (tl.sum(f1 * f1, axis=0) + tl.sum(f2 * f2, axis=0)) * inv_dim
-    rs = tl.rsqrt(var + eps)
-    is_q = head < n_q_heads
-    w1 = tl.where(is_q, tl.load(qw_ptr + offs), tl.load(kw_ptr + offs)).to(tl.float32)
-    w2 = tl.where(is_q, tl.load(qw_ptr + HALF + offs), tl.load(kw_ptr + HALF + offs)).to(tl.float32)
-    n1 = (w1 * (f1 * rs).to(dt).to(tl.float32)).to(dt).to(tl.float32)  # cast, then weight (HF)
-    n2 = (w2 * (f2 * rs).to(dt).to(tl.float32)).to(dt).to(tl.float32)
+    # WRITE_KV is a compile-time constant: without it this branch is not even compiled (the
+    # pointers passed in its place are dummies of another type).
+    if WRITE_KV and head >= n_q_heads + n_kv_heads:
+        # V head: no norm, no RoPE; only copied to its cache row. Fusing this copy (and the K
+        # one below) here replaces 2 separate copy kernels per layer.
+        pos = tl.load(pos_ptr + tok)
+        row = vc_ptr + (pos * n_kv_heads + (head - n_q_heads - n_kv_heads)) * HEAD_DIM
+        tl.store(row + offs, x1)
+        tl.store(row + HALF + offs, x2)
+    else:
+        # NeoX pairing: element j rotates with element j + 64, so the two halves are separate.
+        dt = x1.dtype
+        f1, f2 = x1.to(tl.float32), x2.to(tl.float32)
 
-    # RoPE with this token's row of the precomputed table (already in the model dtype, as HF).
-    c1 = tl.load(cos_ptr + tok * stride_cos + offs).to(tl.float32)
-    c2 = tl.load(cos_ptr + tok * stride_cos + HALF + offs).to(tl.float32)
-    s1 = tl.load(sin_ptr + tok * stride_cos + offs).to(tl.float32)
-    s2 = tl.load(sin_ptr + tok * stride_cos + HALF + offs).to(tl.float32)
-    # first half:  x1*cos1 + (-x2)*sin1      second half:  x2*cos2 + x1*sin2
-    o1 = ((n1 * c1).to(dt).to(tl.float32) + (-n2 * s1).to(dt).to(tl.float32)).to(dt)
-    o2 = ((n2 * c2).to(dt).to(tl.float32) + (n1 * s2).to(dt).to(tl.float32)).to(dt)
-    # In place is safe: every program reads and writes only its own 128 numbers.
-    tl.store(base + offs, o1)
-    tl.store(base + HALF + offs, o2)
+        # RMSNorm over the whole head (both halves). torch's mean() multiplies the sum by a
+        # fp32 1/N; a Triton `/` would compile to an approximate division (div.approx.f32).
+        var = (tl.sum(f1 * f1, axis=0) + tl.sum(f2 * f2, axis=0)) * inv_dim
+        rs = tl.rsqrt(var + eps)
+        is_q = head < n_q_heads
+        w1 = tl.where(is_q, tl.load(qw_ptr + offs), tl.load(kw_ptr + offs)).to(tl.float32)
+        w2 = tl.where(is_q, tl.load(qw_ptr + HALF + offs), tl.load(kw_ptr + HALF + offs)).to(tl.float32)
+        n1 = (w1 * (f1 * rs).to(dt).to(tl.float32)).to(dt).to(tl.float32)  # cast, then weight (HF)
+        n2 = (w2 * (f2 * rs).to(dt).to(tl.float32)).to(dt).to(tl.float32)
+
+        # RoPE with this token's row of the precomputed table (in the model dtype, as HF).
+        c1 = tl.load(cos_ptr + tok * stride_cos + offs).to(tl.float32)
+        c2 = tl.load(cos_ptr + tok * stride_cos + HALF + offs).to(tl.float32)
+        s1 = tl.load(sin_ptr + tok * stride_cos + offs).to(tl.float32)
+        s2 = tl.load(sin_ptr + tok * stride_cos + HALF + offs).to(tl.float32)
+        # first half:  x1*cos1 + (-x2)*sin1      second half:  x2*cos2 + x1*sin2
+        o1 = ((n1 * c1).to(dt).to(tl.float32) + (-n2 * s1).to(dt).to(tl.float32)).to(dt)
+        o2 = ((n2 * c2).to(dt).to(tl.float32) + (n1 * s2).to(dt).to(tl.float32)).to(dt)
+        # In place is safe: every program reads and writes only its own 128 numbers.
+        tl.store(base + offs, o1)
+        tl.store(base + HALF + offs, o2)
+        if WRITE_KV:
+            if head >= n_q_heads:  # K head: the rotated key also goes to its cache row
+                pos = tl.load(pos_ptr + tok)
+                row = kc_ptr + (pos * n_kv_heads + (head - n_q_heads)) * HEAD_DIM
+                tl.store(row + offs, o1)
+                tl.store(row + HALF + offs, o2)
 
 
 def qk_norm_rope_(
     qkv: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor,
     cos: torch.Tensor, sin: torch.Tensor, n_q_heads: int, n_kv_heads: int, eps: float,
+    k_cache: torch.Tensor | None = None, v_cache: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
 ) -> None:
     """In place on qkv [T, (Hq + 2*Hkv) * D]: q and k heads normalized and rotated, v untouched.
-    cos, sin: [T, D], row t = position of token t."""
+    cos, sin: [T, D], row t = position of token t.
+    With k_cache / v_cache (one layer's [max_len, Hkv, D] slabs) and positions (GPU int64 [T]):
+    the rotated K and the V of token t are also written to cache row positions[t]. No bounds
+    check on the GPU: the caller checks the length on the host."""
     T = qkv.shape[0]
     D = q_weight.shape[0]
     assert qkv.dim() == 2 and qkv.stride(-1) == 1 and qkv.shape[1] == (n_q_heads + 2 * n_kv_heads) * D
     assert cos.shape == (T, D) and sin.shape == (T, D) and cos.stride() == sin.stride() and cos.stride(-1) == 1
     assert D % 2 == 0 and (D & (D - 1)) == 0, "head_dim must be a power of two (tl.arange)"
-    _qk_norm_rope_kernel[(T, n_q_heads + n_kv_heads)](
+    write = k_cache is not None
+    if write:
+        for c in (k_cache, v_cache):
+            assert c.is_contiguous() and c.shape[1:] == (n_kv_heads, D) and c.dtype == qkv.dtype
+        assert positions is not None and positions.shape == (T,) and positions.dtype == torch.int64
+    _qk_norm_rope_kernel[(T, n_q_heads + n_kv_heads + (n_kv_heads if write else 0))](
         qkv, q_weight, k_weight, cos, sin,
-        qkv.stride(0), cos.stride(0), n_q_heads, eps, 1.0 / D,
-        HEAD_DIM=D, num_warps=1,  # 64 elements per half: one warp, 2 per thread
-        enable_fp_fusion=False,   # keep every bf16 rounding HF has (see kernels/__init__.py)
+        k_cache if write else qkv, v_cache if write else qkv, positions if write else qkv,
+        qkv.stride(0), cos.stride(0), n_q_heads, n_kv_heads, eps, 1.0 / D,
+        HEAD_DIM=D, WRITE_KV=write, num_warps=1,  # 64 elements per half: one warp, 2 per thread
+        enable_fp_fusion=False,  # keep every bf16 rounding HF has (see kernels/__init__.py)
     )

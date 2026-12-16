@@ -1,0 +1,41 @@
+{
+  "label": "cuda_graph",
+  "model": "Qwen3-1.7B",
+  "prompt_tokens": 23,
+  "new_tokens": 128,
+  "reps": 5,
+  "ttft_ms": 10.741663980297744,
+  "ttft_all_ms": [
+    11.018309014616534,
+    10.741663980297744,
+    10.707231005653739,
+    10.716730001149699,
+    10.759473021607846
+  ],
+  "total_all_ms": [
+    1279.1745449940208,
+    1276.8604629964102,
+    1273.1037890189327,
+    1270.5807389866095,
+    1271.5448419912718
+  ],
+  "tpot_ms": 9.939859252272717,
+  "decode_tok_s": 100.6050462707863,
+  "ceiling_tok_s": 107.26519987583907,
+  "pct_of_ceiling": 0.9379094653926717,
+  "peak_vram_bytes": 4090865664,
+  "kv_cache_bytes": 469762048,
+  "answer_first_40": "The sky appears blue because of the way sunlight interacts with the Earth's atmosphere. When sunlight enters the atmosphere, it collides with molecules and small particles in the air, causing the light to scatter in",
+  "env": {
+    "date": "2026-12-16T21:51:46",
+    "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "torch": "2.15.0+cu132",
+    "cuda_runtime": "13.2",
+    "power_profile": "balanced",
+    "driver": "595.99.02",
+    "gpu_power_limit_w": "95.00",
+    "gpu_temp_c": "67",
+    "sm_clock_mhz": "2512",
+    "mem_clock_mhz": "12001"
+  }
+}

@@ -15,6 +15,7 @@ import time
 import torch
 
 from qengine.cache.kv_cache import KVCache
+from qengine.engine.cuda_graph import decode_graph
 from qengine.engine.naive_generate import GenerationResult
 
 
@@ -36,7 +37,33 @@ def generate(
     res = GenerationResult(prompt_len=len(prompt_ids), tokens=[], stopped_on_eos=False)
     ids = torch.tensor(prompt_ids, dtype=torch.long, device=device)  # one host->device copy, at prefill
     pos = 0  # number of positions already in the cache
-    for _ in range(max_new_tokens):
+    use_graph = model.engine is not None and model.engine.cuda_graph
+    for step in range(max_new_tokens):
+        if use_graph and step > 0:
+            # Decode by graph replay (prefill, step 0, stays eager: its length varies).
+            t0 = time.perf_counter()
+            if step == 1:
+                graph = decode_graph(model, kv_cache, ids, pos)  # captured once per (model, cache)
+                planned = None
+            if planned != pos + 1:
+                graph.plan(pos + 1)  # first step, or the look-ahead below was skipped
+            graph.replay()
+            planned = None
+            if step + 1 < max_new_tokens and pos + 2 <= kv_cache.max_len:
+                # Plan the NEXT step now, while the GPU runs this one (CPU work off the
+                # critical path). If EOS stops us, this plan is simply unused.
+                graph.plan(pos + 2)
+                planned = pos + 2
+            next_id = int(graph.ids)  # the per-step sync: host needs the token for EOS
+            res.step_seconds.append(time.perf_counter() - t0)
+            if keep_logits:
+                res.step_logits.append(graph.logits[0].float().cpu())
+            pos += 1
+            res.tokens.append(next_id)
+            if next_id in eos_token_ids and not ignore_eos:
+                res.stopped_on_eos = True
+                break
+            continue
         t0 = time.perf_counter()
         # The cache is simply overwritten from position 0 on a new prompt: no clearing needed,
         # attention only ever reads positions < pos + len(ids).

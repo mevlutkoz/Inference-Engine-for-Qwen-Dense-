@@ -97,6 +97,7 @@ Target: >= 96.6 tok/s (90%).
 | 4. FlashInfer attention (prefill + decode) | 12.56 ms | 11.75 ms | 85.1 | 79.4% | 12.02 ms (83.2 tok/s, 80.0%) | 3.68 / 3.73 GiB |
 | 5a. Triton fused residual-add + RMSNorm | 11.99 ms | 11.23 ms | 89.0 | 83.0% | 11.79 ms (84.8 tok/s, 81.6%) | 3.68 / 3.73 GiB |
 | 5b. Triton QK-Norm + RoPE and SiLU x mul | 10.77 ms | 10.06 ms | **99.4** | **92.6%** | 10.38 ms (96.4 tok/s, 92.7%) | 3.68 / 3.71 GiB |
+| 6. CUDA graph decode (+ K/V write fused into the QK kernel) | 10.74 ms | 9.94 ms | **100.6** | **93.8%** | 10.21 ms (97.9 tok/s, 94.1%) | 3.81 / 3.84 GiB |
 
 **Run-to-run noise.** Separate runs of the same code differ by up to ~0.3 ms TPOT (GPU clock and
 temperature). Sub-step 3's single run looked *slower* than sub-step 2 (14.46 vs 14.15 ms); an
@@ -195,3 +196,33 @@ FlashInfer's two-kernel path) but 2x slower than torch.compile at T=972 (24.6 vs
 one 1-warp program per token-head); x28 layers that is 0.34 ms of an ~85 ms TTFT.
 Decision: defaults stay our Triton kernels (same speed, faithful to the HF reference);
 FlashInfer remains selectable (`--set norm_backend=flashinfer act_backend=flashinfer`).
+
+**Sub-step 6: CUDA graph decode.** Same engine, `--disable cuda_graph` = eager decode (both with
+the K/V cache write fused into the QK-Norm+RoPE kernel). A/B, 2 rounds each, AC power:
+
+| | graph | eager | gain |
+|---|---|---|---|
+| TPOT, plan() before each replay | 9.99 / 9.97 ms | 10.03 / 10.02 ms | -0.05 ms |
+| TPOT, next plan() overlapped with the running replay (final) | 9.94 / 9.94 ms | 10.03 / 10.03 ms | **-0.09 ms (-0.9%)** |
+| TPOT with all 32 CPU threads busy (single runs) | 10.15 ms | 10.25 ms | -0.10 ms |
+
+Nsight Systems, median of 100 decode steps (`scripts/profile_decode.py`; nsys slows every CUDA
+API call, so the eager wall time under the profiler is inflated; the host-clock rows are
+without profiler):
+
+| mode | wall | CPU enqueue | GPU busy | GPU idle | kernels/step |
+|---|---|---|---|---|---|
+| eager, under nsys | 13388 µs | 11699 µs | 9757 µs | 3630 µs | 257 |
+| graph, under nsys | 10189 µs | 224 µs | 9852 µs | 337 µs | 287 |
+| eager, no profiler | 10058 µs | 4518 µs | | | |
+| graph, no profiler | 10039 µs | 82 µs | | | |
+
+Why the graph gains so little here: after sub-steps 3-5 an eager step is only ~257 kernels; the
+CPU enqueues them in ~4.5 ms while the GPU needs ~9.8 ms, so the CPU is always ahead and the GPU
+never waits for a launch except at the start of a step. The 113 GEMVs alone take 9.54 ms (3.44 GB
+at ~361 GB/s = 97.5% of the measured 370 GB/s roofline). The graph cuts CPU work per step 55x
+(4.5 ms -> 0.08 ms), which matters once the host has other work (scheduler, API server: phases
+3 and 5) or a slower CPU. Its GPU side is slightly heavier: FlashInfer's graph-capable paged
+decode (4.7 µs at ctx 100 vs 3.8 µs single_decode; split-KV merge kernel at long context).
+The first graph version wrote K/V with index_copy_ (2 kernels x 28 layers, ~2.4 µs each) and
+was no faster than eager; fusing the cache write into the QK kernel removed them.

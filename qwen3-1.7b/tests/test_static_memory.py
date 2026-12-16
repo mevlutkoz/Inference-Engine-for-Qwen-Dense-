@@ -5,8 +5,12 @@ What eager PyTorch can guarantee (checked here):
   * no new cudaMalloc segment and no growth of allocated memory over 100 decode steps,
   * RoPE table rows bit-identical to on-the-fly cos/sin,
   * copy-free GQA attention equal to the reference attention.
-"Zero allocator calls per step" needs CUDA graph replay (sub-step 6) and is tested there.
+"Zero allocator calls per step" needs CUDA graph replay (sub-step 6): tested at the end of
+this file, together with the graph path's host->device traffic (only FlashInfer's per-step
+plan metadata) and graph-vs-eager equality.
 """
+
+import gc
 
 import pytest
 import torch
@@ -59,12 +63,24 @@ def test_cached_attention_gqa_order():
 
 
 @pytest.fixture(scope="module")
-def engine():
+def shared():
+    # ONE engine model + cache for the whole file (two would not fit in 8 GB). The layers are
+    # the same for both decode paths; generate() picks eager or graph from model.engine, so
+    # each test sets the path it checks.
     model, _ = build_model(M17, "cuda", torch.bfloat16, engine=EngineConfig())
     cache = KVCache(model.cfg, 4096, "cuda", torch.bfloat16)
     yield model, cache
     del model, cache
+    gc.collect()
     torch.cuda.empty_cache()
+
+
+@pytest.fixture
+def engine(shared):
+    """The eager decode path (sub-step 2 guarantees)."""
+    shared[0].engine = EngineConfig(cuda_graph=False)
+    yield shared
+    shared[0].engine = EngineConfig()
 
 
 def test_no_memory_growth_over_100_decode_steps(engine):
@@ -91,3 +107,85 @@ def test_no_host_to_device_copy_in_decode(engine):
         generate(model, cache, prompt, steps + 1, set(), ignore_eos=True)
     h2d = sum(e.count for e in prof.key_averages() if "HtoD" in e.key)
     assert h2d == 1, f"expected only the prompt upload, got {h2d} host->device copies"
+
+
+# ---------------- sub-step 6: CUDA graph decode ----------------
+
+@pytest.fixture
+def graph_engine(shared):
+    shared[0].engine = EngineConfig()
+    return shared
+
+
+def _graph_ready(model, cache, prompt):
+    """Prefill eagerly, then return the captured decode graph set to the first decode step."""
+    from qengine.engine.cuda_graph import decode_graph
+
+    model.model.rotary_emb.precompute(cache.max_len, torch.bfloat16)
+    ids = torch.tensor(prompt, device="cuda")
+    nxt = torch.argmax(model(ids, last_only=True, kv_cache=cache, start_pos=0)[0]).view(1)
+    return decode_graph(model, cache, nxt, len(prompt))
+
+
+def test_graph_decode_makes_no_allocator_calls(graph_engine):
+    """The criterion moved here from sub-step 2: allocator counters unchanged across 100 decode
+    steps. A replay reuses the addresses recorded at capture, so not even the caching
+    allocator is asked for memory (eager: ~1000 allocations per step)."""
+    model, cache = graph_engine
+    prompt = list(range(1000, 1023))
+    graph = _graph_ready(model, cache, prompt)
+    pos = len(prompt)
+    for _ in range(3):  # FlashInfer plan's first calls
+        graph.step(pos + 1)
+        pos += 1
+    torch.cuda.synchronize()
+    s0 = torch.cuda.memory_stats()
+    for _ in range(100):
+        graph.step(pos + 1)
+        int(graph.ids)
+        pos += 1
+    torch.cuda.synchronize()
+    s1 = torch.cuda.memory_stats()
+    for key in ("allocation.all.allocated", "allocation.all.freed", "segment.all.allocated",
+                "allocated_bytes.all.current"):
+        assert s1[key] == s0[key], f"{key}: {s0[key]} -> {s1[key]}"
+
+
+def test_graph_decode_host_to_device_is_plan_metadata_only(graph_engine):
+    """In the graph path the only host->device traffic per step is FlashInfer's plan(): the
+    page count, last-page length and split-KV work partition, copied asynchronously into the
+    fixed buffers the captured attention kernels read (4 copies, measured; the scheme vLLM and
+    SGLang use). The token itself never leaves the GPU."""
+    model, cache = graph_engine
+    prompt = list(range(1000, 1023))
+    graph = _graph_ready(model, cache, prompt)
+    pos = len(prompt)
+    graph.step(pos + 1)
+    pos += 1
+    steps = 10
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        for _ in range(steps):
+            graph.step(pos + 1)
+            int(graph.ids)
+            pos += 1
+    h2d = sum(e.count for e in prof.key_averages() if "HtoD" in e.key)
+    assert h2d == 4 * steps, f"{h2d} host->device copies in {steps} steps"
+
+
+def test_graph_decode_equals_eager_decode(graph_engine):
+    """Same prompt, eager decode (single_decode kernel) vs graph replay (paged decode kernel):
+    below ~500 positions FlashInfer does not split the KV range and both kernels sum in the
+    same order, so every step's logits are bit-identical (longer contexts: split-KV merge,
+    <= 2e-3 attention difference, covered by the engine-vs-reference tests)."""
+    model, cache = graph_engine
+    prompt = list(range(2000, 2040))
+    model.engine = EngineConfig()
+    g = generate(model, cache, prompt, 40, set(), ignore_eos=True, keep_logits=True)
+    model.engine = EngineConfig(cuda_graph=False)
+    try:
+        e = generate(model, cache, prompt, 40, set(), ignore_eos=True, keep_logits=True)
+    finally:
+        model.engine = EngineConfig()
+    assert g.tokens == e.tokens
+    for i, (a, b) in enumerate(zip(g.step_logits, e.step_logits)):
+        assert torch.equal(a, b), f"step {i}"

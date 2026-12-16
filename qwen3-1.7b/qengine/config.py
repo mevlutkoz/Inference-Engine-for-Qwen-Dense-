@@ -119,6 +119,10 @@ class EngineConfig:
     # falls back to torch for them.
     qk_norm_rope_backend: str = "triton"
     act_backend: str = "triton"
+    # Decode steps replay one captured CUDA graph (qengine/engine/cuda_graph.py); attention
+    # then runs FlashInfer's paged decode wrapper over the same cache. False = eager decode
+    # with single_decode_with_kv_cache (the sub-step 5 engine).
+    cuda_graph: bool = True
 
     def __post_init__(self):
         if self.attention_backend not in ("flashinfer", "torch"):
@@ -126,6 +130,8 @@ class EngineConfig:
         allowed = {"norm_backend": ("triton", "torch", "flashinfer"),
                    "qk_norm_rope_backend": ("triton", "torch"),
                    "act_backend": ("triton", "torch", "flashinfer")}
+        if self.cuda_graph and self.attention_backend != "flashinfer":
+            raise ValueError("cuda_graph needs attention_backend='flashinfer' (graph-capable decode)")
         for name, ok in allowed.items():
             if getattr(self, name) not in ok:
                 raise ValueError(f"unknown {name} {getattr(self, name)!r}")

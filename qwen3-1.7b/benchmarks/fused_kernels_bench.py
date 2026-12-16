@@ -69,10 +69,10 @@ def capture():
         rec["norm"].append((x.cpu(), r.cpu(), self.weight.detach().cpu(), self.eps))
         return add_fwd(self, x, r)
 
-    def qk_spy(self, x, cos, sin):
+    def qk_spy(self, x, cos, sin, *rest):
         rec["qk"].append((self.qkv_proj(x).cpu(), self.q_norm.weight.detach().cpu(),
                           self.k_norm.weight.detach().cpu(), cos.cpu(), sin.cpu(), self.q_norm.eps))
-        return qk_fwd(self, x, cos, sin)
+        return qk_fwd(self, x, cos, sin, *rest)
 
     def mlp_spy(self, x):
         rec["act"].append(self.gate_up_proj(x).cpu())

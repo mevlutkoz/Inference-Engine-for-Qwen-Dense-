@@ -256,8 +256,8 @@ def test_triton_qk_norm_rope_real_activations(monkeypatch):
 
     eager_qkv = Qwen3Attention.qkv_proj_norm_rope
 
-    def spy(self, x, cos, sin):
-        q, k, v = eager_qkv(self, x, cos, sin)  # what the model uses (eager torch)
+    def spy(self, x, cos, sin, *rest):
+        q, k, v = eager_qkv(self, x, cos, sin, *rest)  # what the model uses (eager torch)
         qkv = self.qkv_proj(x)
         T = x.shape[0]
         raw_q, raw_k, _ = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -317,3 +317,34 @@ def test_flashinfer_backends_characterized():
     out = _fi().activation.silu_and_mul(gu)
     assert ((out.float() - ref.float()).abs() / bf16_ulp(ref.float())).max() <= 1.0
     assert mlp.act_backend == "flashinfer"
+
+
+@pytest.mark.parametrize("T,start", [(1, 0), (1, 4000), (9, 100)])
+def test_triton_qk_norm_rope_writes_kv_cache(T, start):
+    """With cache slabs + GPU positions the kernel also writes the rotated K and the raw V to
+    rows positions[t]; q/k in qkv are the same as without the cache write; no other cache row
+    is touched."""
+    from qengine.kernels.qk_norm_rope import qk_norm_rope_
+    from qengine.model.layers import RotaryEmbedding
+
+    hq, hkv, D, max_len = 16, 8, 128, 4096
+    g = torch.Generator(device="cuda").manual_seed(2)
+    qkv = (torch.randn(T, (hq + 2 * hkv) * D, device="cuda", generator=g) * 3).to(torch.bfloat16)
+    qw = (torch.rand(D, device="cuda", generator=g) * 2).to(torch.bfloat16)
+    kw = (torch.rand(D, device="cuda", generator=g) * 2).to(torch.bfloat16)
+    rope = RotaryEmbedding(D, 1_000_000.0).to("cuda")
+    rope.precompute(max_len, torch.bfloat16)
+    cos, sin = rope.table_slice(start, T)
+    k_cache = torch.full((max_len, hkv, D), 7.0, device="cuda", dtype=torch.bfloat16)  # sentinel
+    v_cache = torch.full_like(k_cache, 7.0)
+    plain = qkv.clone()
+    qk_norm_rope_(plain, qw, kw, cos, sin, hq, hkv, EPS)  # no cache write: the reference
+    pos = torch.arange(start, start + T, device="cuda")
+    qk_norm_rope_(qkv, qw, kw, cos, sin, hq, hkv, EPS, k_cache, v_cache, pos)
+    assert torch.equal(qkv, plain)
+    _, k_ref, v_ref = plain.split([hq * D, hkv * D, hkv * D], dim=-1)
+    assert torch.equal(k_cache[start:start + T], k_ref.reshape(T, hkv, D))
+    assert torch.equal(v_cache[start:start + T], v_ref.reshape(T, hkv, D))
+    untouched = torch.ones(max_len, dtype=torch.bool)
+    untouched[start:start + T] = False
+    assert (k_cache[untouched] == 7.0).all() and (v_cache[untouched] == 7.0).all()

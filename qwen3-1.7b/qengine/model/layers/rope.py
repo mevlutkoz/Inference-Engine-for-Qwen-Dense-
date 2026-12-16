@@ -36,6 +36,12 @@ class RotaryEmbedding(nn.Module):
         """Build cos/sin for positions 0..max_len-1 once (phase 2: no per-step trig, no
         per-step allocations). Same elementwise ops as forward(), so every row is bit-identical
         to computing that position on the fly."""
+        if (self.cos_table is not None and self.cos_table.shape[0] >= max_len
+                and self.cos_table.dtype == dtype):
+            # Already there: keep the SAME tensors. A captured CUDA graph reads the table at
+            # the address it had at capture time; rebuilding it would leave the graph reading
+            # freed memory (this happened in a test, sub-step 6).
+            return
         positions = torch.arange(max_len, device=self.inv_freq.device)
         self.cos_table, self.sin_table = self.forward(positions, dtype)
 

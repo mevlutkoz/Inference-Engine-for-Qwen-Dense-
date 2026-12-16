@@ -150,8 +150,8 @@ Read this section first when resuming phase 2 in a new session.
 | 5a. Triton add+RMSNorm | done | c21cc9e | 89.0 tok/s (83.0%) |
 | 5b. Triton QK-Norm+RoPE, SiLU x mul | done | fd7214d | **99.4 tok/s (92.6%)** |
 | 5c. Comparison vs torch.compile / FlashInfer fused ops, defaults | done | (this commit) | defaults unchanged (Triton) |
-| 6. CUDA graph for decode | **next** | | |
-| 7. Profiling, docs/phase-2.md, demo, questions | todo | | |
+| 6. CUDA graph for decode | done | (this commit) | **100.6 tok/s (93.8%)** |
+| 7. Profiling, docs/phase-2.md, demo, questions | **next** | | |
 
 Target: >= 96.6 tok/s (TPOT <= 10.35 ms). Weight reads alone take 9.3 ms; GEMVs already run at
 87-98% of the roofline, so the remaining ~2.4 ms is small ops + launch overhead.
@@ -243,3 +243,21 @@ torch.compile was compared per op (kernel level), not as a whole-model compile: 
 the CUDA-graph alternative and is discussed in sub-step 6. Finding for sub-step 6: removing
 launch cost of these ops did not move TPOT, so the decode step is close to GPU-bound; expect a
 smaller CUDA-graph gain than the ~1700 launches suggested.
+
+**2026-12-16, sub-step 6: CUDA graph decode.** Implemented with FlashInfer's
+BatchDecodeWithPagedKVCacheWrapper (use_cuda_graph) over a paged VIEW of the contiguous cache
+(16 positions per page, page table 0,1,2,...); one capture serves every length (checked 1..4096
+against single_decode: identical below ~500 positions, <= 2e-3 with split-KV). Position as a GPU
+tensor; K/V cache write fused into the Triton QK-Norm+RoPE kernel (positions read on the GPU).
+Tests:
+- the sub-step 2 criterion "allocator counters unchanged across 100 decode steps" now holds and
+  is tested on graph replay (allocation, free, segment and byte counters all unchanged);
+- host->device traffic of the graph path is exactly FlashInfer's plan metadata, 4 async copies
+  per step (tested); the eager path keeps its "prompt upload only" test unchanged;
+- graph decode bit-identical to eager decode below the split-KV threshold (tested); the engine
+  vs reference greedy and 972-position accuracy tests now run on the graph path and pass.
+Measured gain is small (-0.09 ms, 0.9%): the eager step was already GPU-bound (see BENCHMARKS).
+Bugs found and fixed while building it: capture warm-up wrote K/V at position 0 when the input
+buffers were not set yet; precompute() rebuilt the RoPE table and left the graph reading freed
+memory (now idempotent + address guard); a graph<->cache reference cycle kept ~3.8 GiB alive
+until the cycle collector ran (now a weak proxy).
