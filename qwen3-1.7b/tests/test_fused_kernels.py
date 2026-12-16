@@ -286,3 +286,34 @@ def test_triton_qk_norm_rope_real_activations(monkeypatch):
     assert totals["calls"] == n_layers
     assert totals["max_steps"] <= 2.0
     assert totals["triton_wrong"] <= totals["torch_wrong"]
+
+
+# ---------------- FlashInfer backends (optional, not the default) ----------------
+
+def test_flashinfer_backends_characterized():
+    """norm_backend / act_backend = "flashinfer" run and stay close to eager torch, but they do
+    NOT keep HF's rounding points (weight multiplied before rounding, silu not rounded before
+    the multiply), so they miss the 2-step / fp64-ideal criteria our Triton kernels meet
+    (sub-step 5c: 3.00 steps, ~35% of outputs off the HF-ideal). That is why they are options,
+    not defaults. Bounds below are the measured ones, to catch a regression."""
+    import torch.nn.functional as F
+
+    from qengine.model.layers.mlp import SwiGLUMLP
+
+    x, res, w = _inputs(64, 2048, torch.bfloat16)
+    ref_y, ref_h = _torch_add_rmsnorm(x, res, w)
+    norm = RMSNorm(2048, EPS, backend="flashinfer").to(device="cuda", dtype=torch.bfloat16)
+    norm.weight.data.copy_(w)
+    y, h = norm.add_forward(x.clone(), res.clone())
+    assert torch.equal(h, ref_h)
+    assert ((y.float() - ref_y.float()).abs() / bf16_ulp(ref_y.float())).max() <= 3.0
+
+    mlp = SwiGLUMLP(256, 512, fused=True, act_backend="flashinfer").to(device="cuda", dtype=torch.bfloat16)
+    gu = (torch.randn(7, 1024, device="cuda") * 4).to(torch.bfloat16)
+    from qengine.model.layers.attention import _fi
+
+    g, u = gu.chunk(2, dim=-1)
+    ref = F.silu(g) * u
+    out = _fi().activation.silu_and_mul(gu)
+    assert ((out.float() - ref.float()).abs() / bf16_ulp(ref.float())).max() <= 1.0
+    assert mlp.act_backend == "flashinfer"

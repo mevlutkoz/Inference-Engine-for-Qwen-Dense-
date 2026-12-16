@@ -1,0 +1,164 @@
+{
+  "add + RMSNorm": {
+    "eager torch": {
+      "ideal_mismatch": 655,
+      "elements": 111476736,
+      "max_steps_vs_eager": 0.0,
+      "us_T1": {
+        "eager": 33.36,
+        "graph": 7.57
+      },
+      "us_T972": {
+        "eager": 116.3,
+        "graph": 100.4
+      }
+    },
+    "torch.compile": {
+      "ideal_mismatch": 29825661,
+      "elements": 111476736,
+      "max_steps_vs_eager": 2.0,
+      "us_T1": {
+        "eager": 14.03,
+        "graph": 1.29
+      },
+      "us_T972": {
+        "eager": 13.66,
+        "graph": 9.39
+      }
+    },
+    "our Triton": {
+      "ideal_mismatch": 582,
+      "elements": 111476736,
+      "max_steps_vs_eager": 2.0,
+      "us_T1": {
+        "eager": 10.13,
+        "graph": 1.17
+      },
+      "us_T972": {
+        "eager": 10.08,
+        "graph": 8.35
+      }
+    },
+    "FlashInfer": {
+      "ideal_mismatch": 38450013,
+      "elements": 111476736,
+      "max_steps_vs_eager": 3.0,
+      "us_T1": {
+        "eager": 9.07,
+        "graph": 1.07
+      },
+      "us_T972": {
+        "eager": 9.66,
+        "graph": 9.51
+      }
+    }
+  },
+  "SiLU x mul": {
+    "eager torch": {
+      "ideal_mismatch": 0,
+      "elements": 167215104,
+      "max_steps_vs_eager": 0.0,
+      "us_T1": {
+        "eager": 8.07,
+        "graph": 2.05
+      },
+      "us_T972": {
+        "eager": 156.12,
+        "graph": 155.93
+      }
+    },
+    "torch.compile": {
+      "ideal_mismatch": 46020573,
+      "elements": 167215104,
+      "max_steps_vs_eager": 1.0,
+      "us_T1": {
+        "eager": 12.88,
+        "graph": 0.85
+      },
+      "us_T972": {
+        "eager": 55.68,
+        "graph": 74.72
+      }
+    },
+    "our Triton": {
+      "ideal_mismatch": 0,
+      "elements": 167215104,
+      "max_steps_vs_eager": 0.0,
+      "us_T1": {
+        "eager": 10.01,
+        "graph": 1.08
+      },
+      "us_T972": {
+        "eager": 74.49,
+        "graph": 77.5
+      }
+    },
+    "FlashInfer": {
+      "ideal_mismatch": 46020558,
+      "elements": 167215104,
+      "max_steps_vs_eager": 1.0,
+      "us_T1": {
+        "eager": 5.91,
+        "graph": 0.83
+      },
+      "us_T972": {
+        "eager": 71.0,
+        "graph": 73.37
+      }
+    }
+  },
+  "QK-Norm + RoPE": {
+    "eager torch": {
+      "ideal_mismatch": 515,
+      "elements": 83607552,
+      "max_steps_vs_eager": 0.0,
+      "us_T1": {
+        "eager": 124.49,
+        "graph": 30.63
+      },
+      "us_T972": {
+        "eager": 285.2,
+        "graph": 217.19
+      }
+    },
+    "torch.compile": {
+      "ideal_mismatch": 34861375,
+      "elements": 83607552,
+      "max_steps_vs_eager": 3.0,
+      "us_T1": {
+        "eager": 17.07,
+        "graph": 2.67
+      },
+      "us_T972": {
+        "eager": 16.42,
+        "graph": 12.5
+      }
+    },
+    "our Triton": {
+      "ideal_mismatch": 501,
+      "elements": 83607552,
+      "max_steps_vs_eager": 2.0,
+      "us_T1": {
+        "eager": 13.23,
+        "graph": 1.31
+      },
+      "us_T972": {
+        "eager": 26.3,
+        "graph": 24.58
+      }
+    },
+    "FlashInfer": {
+      "ideal_mismatch": 35340187,
+      "elements": 83607552,
+      "max_steps_vs_eager": 3.0,
+      "us_T1": {
+        "eager": 37.35,
+        "graph": 3.98
+      },
+      "us_T972": {
+        "eager": 55.28,
+        "graph": 35.12
+      }
+    }
+  }
+}

@@ -148,9 +148,9 @@ Read this section first when resuming phase 2 in a new session.
 | 3. Fused qkv / gate_up + `EngineConfig` + packed loader | done | ecbeae2 | A/B -0.5 ms TPOT |
 | 4. FlashInfer prefill + decode | done | 57940db | **85.1 tok/s (79.4%)**, TPOT 11.75 ms |
 | 5a. Triton add+RMSNorm | done | c21cc9e | 89.0 tok/s (83.0%) |
-| 5b. Triton QK-Norm+RoPE, SiLU x mul | done | (this commit) | **99.4 tok/s (92.6%)** |
-| 5c. Comparison vs torch.compile / FlashInfer fused ops, defaults | **next** | | |
-| 6. CUDA graph for decode (+ nsys before/after) | todo | | |
+| 5b. Triton QK-Norm+RoPE, SiLU x mul | done | fd7214d | **99.4 tok/s (92.6%)** |
+| 5c. Comparison vs torch.compile / FlashInfer fused ops, defaults | done | (this commit) | defaults unchanged (Triton) |
+| 6. CUDA graph for decode | **next** | | |
 | 7. Profiling, docs/phase-2.md, demo, questions | todo | | |
 
 Target: >= 96.6 tok/s (TPOT <= 10.35 ms). Weight reads alone take 9.3 ms; GEMVs already run at
@@ -234,3 +234,12 @@ Also found while writing 5b: Triton's default FMA contraction merged HF's bf16(a
 bf16(b*sin) into one fma.rn.bf16x2 (seen in the PTX), skipping a rounding (~9% of outputs off by
 1 step), and `/ N` compiled to div.approx.f32. All our kernels now pass enable_fp_fusion=False
 and multiply by a host-computed fp32 1/N like torch's mean().
+
+**2026-12-16, sub-step 5c: defaults decided by measurement.** Our Triton kernels stay default:
+end-to-end TPOT equal to FlashInfer's fused ops (10.07 vs 10.08 ms), they keep HF's rounding
+points (FlashInfer / torch.compile move 27-42% of outputs 1-3 bf16 steps and fail the kernel
+criterion), and our QK-Norm+RoPE is the fastest at decode. FlashInfer norm/SiLU is selectable.
+torch.compile was compared per op (kernel level), not as a whole-model compile: the latter is
+the CUDA-graph alternative and is discussed in sub-step 6. Finding for sub-step 6: removing
+launch cost of these ops did not move TPOT, so the decode step is close to GPU-bound; expect a
+smaller CUDA-graph gain than the ~1700 launches suggested.

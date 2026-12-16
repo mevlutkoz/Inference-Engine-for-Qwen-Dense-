@@ -154,3 +154,44 @@ launches per decode step. The phase 2 target (>= 96.6 tok/s, 90%) is reached wit
 sub-step 6 (CUDA graphs) attacks the remaining launch overhead.
 Accuracy (972-token prompt, mean max-top-50 |bf16 - fp32| per position): phase 1 reference
 0.265, engine 0.187.
+
+**Sub-step 5c: fused-op comparison** (`benchmarks/fused_kernels_bench.py`, real inputs from every
+layer of a 972-token 1.7B prefill; µs per call, median of 5; eager = Python launch loop,
+graph = CUDA-graph replay = GPU time only; "HF-ideal mismatches" = outputs differing from an
+fp64 result with HF's bf16 rounding points; steps vs eager at pair scale for QK-Norm + RoPE):
+
+| Op | Implementation | T=1 eager | T=1 graph | T=972 eager | T=972 graph | HF-ideal mismatches | max steps vs eager |
+|---|---|---|---|---|---|---|---|
+| add + RMSNorm | eager torch | 33.36 | 7.57 | 116.3 | 100.4 | 655 (0.000588%) | 0 |
+| add + RMSNorm | torch.compile | 14.03 | 1.29 | 13.66 | 9.39 | 29,825,661 (26.8%) | 2 |
+| add + RMSNorm | our Triton | 10.13 | 1.17 | 10.08 | 8.35 | 582 (0.000522%) | 2 |
+| add + RMSNorm | FlashInfer | 9.07 | 1.07 | 9.66 | 9.51 | 38,450,013 (34.5%) | 3 |
+| SiLU x mul | eager torch | 8.07 | 2.05 | 156.12 | 155.93 | 0 (0%) | 0 |
+| SiLU x mul | torch.compile | 12.88 | 0.85 | 55.68 | 74.72 | 46,020,573 (27.5%) | 1 |
+| SiLU x mul | our Triton | 10.01 | 1.08 | 74.49 | 77.5 | 0 (0%) | 0 |
+| SiLU x mul | FlashInfer | 5.91 | 0.83 | 71.0 | 73.37 | 46,020,558 (27.5%) | 1 |
+| QK-Norm + RoPE | eager torch | 124.49 | 30.63 | 285.2 | 217.19 | 515 (0.000616%) | 0 |
+| QK-Norm + RoPE | torch.compile | 17.07 | 2.67 | 16.42 | 12.5 | 34,861,375 (41.7%) | 3 |
+| QK-Norm + RoPE | our Triton | 13.23 | 1.31 | 26.3 | 24.58 | 501 (0.000599%) | 2 |
+| QK-Norm + RoPE | FlashInfer | 37.35 | 3.98 | 55.28 | 35.12 | 35,340,187 (42.3%) | 3 |
+
+End-to-end (972-token prompt; mean over positions of max |bf16 - fp32| on the fp32 top-50; and
+A/B TPOT, 2 rounds):
+
+| Engine config | Mean error vs HF fp32 | TPOT |
+|---|---|---|
+| phase 1 reference (HF-identical) | 0.265 | |
+| eager torch fused ops | 0.182 | 11.20 ms (5b A/B) |
+| **our Triton kernels (default)** | 0.187 | 10.07 / 10.08 ms |
+| FlashInfer norm + SiLU, Triton QK | 0.176 | 10.08 / 10.08 ms |
+
+Reading: in a CUDA graph all fused implementations of add+norm and SiLU cost ~1 µs at decode;
+eager launch cost is what differs (FlashInfer's C++ launch ~1-4 µs cheaper than a Triton launch
+from Python), yet end-to-end TPOT is identical, i.e. the decode step is no longer launch-bound
+in these ops. torch.compile and FlashInfer skip HF's intermediate bf16 roundings: 27-42% of
+outputs move 1-3 steps off HF (slightly closer to fp32 end to end), which fails our HF-fidelity
+kernel criterion. Our QK kernel is the fastest at decode (1.3 µs vs 2.7 torch.compile, 4.0
+FlashInfer's two-kernel path) but 2x slower than torch.compile at T=972 (24.6 vs 12.5 µs:
+one 1-warp program per token-head); x28 layers that is 0.34 ms of an ~85 ms TTFT.
+Decision: defaults stay our Triton kernels (same speed, faithful to the HF reference);
+FlashInfer remains selectable (`--set norm_backend=flashinfer act_backend=flashinfer`).

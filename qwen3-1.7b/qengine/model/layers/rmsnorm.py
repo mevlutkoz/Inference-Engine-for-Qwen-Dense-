@@ -11,7 +11,7 @@ class RMSNorm(nn.Module):
         super().__init__()
         self.weight = nn.Parameter(torch.empty(dim))
         self.eps = eps  # from config.json (rms_norm_eps), never hardcoded
-        self.backend = backend  # "torch" (eager, mirrors HF) or "triton" (fused kernel)
+        self.backend = backend  # "torch" (eager, mirrors HF), "triton" or "flashinfer" (fused)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # The exact op order below mirrors HF Qwen3RMSNorm so bf16 results are bit-identical:
@@ -38,6 +38,11 @@ class RMSNorm(nn.Module):
 
             fused_add_rmsnorm_(x, residual, self.weight, self.eps)
             return x, residual
+        if self.backend == "flashinfer":
+            from qengine.model.layers.attention import _fi
+
+            _fi().norm.fused_add_rmsnorm(x, residual, self.weight, self.eps)
+            return x, residual
         h = x + residual
         return self(h), h
 
@@ -47,4 +52,8 @@ class RMSNorm(nn.Module):
             from qengine.kernels.add_rmsnorm import rmsnorm
 
             return rmsnorm(x, self.weight, self.eps)
+        if self.backend == "flashinfer":
+            from qengine.model.layers.attention import _fi
+
+            return _fi().norm.rmsnorm(x, self.weight, self.eps)
         return self(x)

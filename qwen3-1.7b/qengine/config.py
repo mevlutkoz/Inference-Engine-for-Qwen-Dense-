@@ -109,8 +109,9 @@ class EngineConfig:
     fuse_weights: bool = True  # one qkv_proj and one gate_up_proj GEMM instead of 3 and 2
     # "flashinfer" (bf16/fp16 kernels) or "torch" (our matmul attention; also runs in fp32).
     attention_backend: str = "flashinfer"
-    # residual add + RMSNorm: "triton" (our fused kernel, qengine/kernels/add_rmsnorm.py) or
-    # "torch" (eager ops, ~9 kernels per norm).
+    # residual add + RMSNorm: "triton" (our fused kernel, qengine/kernels/add_rmsnorm.py),
+    # "flashinfer" (its fused_add_rmsnorm; multiplies the weight before rounding, unlike HF) or
+    # "torch" (eager ops, ~9 kernels per norm). act_backend takes the same three values.
     norm_backend: str = "triton"
     # QK-Norm + RoPE: "triton" (one in-place kernel on the qkv GEMM output) or "torch".
     # SiLU x mul: "triton" (one kernel on the gate_up output) or "torch".
@@ -122,6 +123,9 @@ class EngineConfig:
     def __post_init__(self):
         if self.attention_backend not in ("flashinfer", "torch"):
             raise ValueError(f"unknown attention_backend {self.attention_backend!r}")
-        for name in ("norm_backend", "qk_norm_rope_backend", "act_backend"):
-            if getattr(self, name) not in ("triton", "torch"):
+        allowed = {"norm_backend": ("triton", "torch", "flashinfer"),
+                   "qk_norm_rope_backend": ("triton", "torch"),
+                   "act_backend": ("triton", "torch", "flashinfer")}
+        for name, ok in allowed.items():
+            if getattr(self, name) not in ok:
                 raise ValueError(f"unknown {name} {getattr(self, name)!r}")
