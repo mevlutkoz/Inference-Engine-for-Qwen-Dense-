@@ -137,57 +137,73 @@ measured against fp32, FlashInfer's error is <= 9.0e-3 on every shape while our 
 The test now uses the fp32 reference as phase 0 did (tolerance unchanged) and additionally
 requires FlashInfer's error to be no larger than our bf16 path's.
 
-## 9. Progress and handoff (updated 2026-12-15, after sub-step 4)
+## 9. Progress and handoff (updated 2026-12-16, after sub-step 6)
 
-Read this section first when resuming phase 2 in a new session.
+Read this section first when resuming phase 2 in a new session. Change-log entries for
+sub-steps 5a-6 were appended after this section (end of file); they belong to section 8.
 
 | Sub-step | Status | Commit | Standard run (23-tok prompt) |
 |---|---|---|---|
 | 1. KV cache + prefill/decode + `engine_bench.py` | done | 60030c5 | 65.8 tok/s (61.3%) |
 | 2. Static memory | done | d8fae05 | 70.7 tok/s (65.9%) |
 | 3. Fused qkv / gate_up + `EngineConfig` + packed loader | done | ecbeae2 | A/B -0.5 ms TPOT |
-| 4. FlashInfer prefill + decode | done | 57940db | **85.1 tok/s (79.4%)**, TPOT 11.75 ms |
+| 4. FlashInfer prefill + decode | done | 57940db | 85.1 tok/s (79.4%) |
 | 5a. Triton add+RMSNorm | done | c21cc9e | 89.0 tok/s (83.0%) |
-| 5b. Triton QK-Norm+RoPE, SiLU x mul | done | fd7214d | **99.4 tok/s (92.6%)** |
-| 5c. Comparison vs torch.compile / FlashInfer fused ops, defaults | done | (this commit) | defaults unchanged (Triton) |
-| 6. CUDA graph for decode | done | (this commit) | **100.6 tok/s (93.8%)** |
-| 7. Profiling, docs/phase-2.md, demo, questions | **next** | | |
+| 5b. Triton QK-Norm+RoPE, SiLU x mul | done | fd7214d | 99.4 tok/s (92.6%) |
+| 5c. Comparison vs torch.compile / FlashInfer fused ops | done | 36c1288 | defaults stay Triton |
+| 6. CUDA graph decode (+ K/V write fused into QK kernel) | done | c8f5576 | **100.6 tok/s (93.8%)**, TPOT 9.94 ms |
+| 7. Profiling table, docs/phase-2.md, demo, questions | **next** | | |
 
-Target: >= 96.6 tok/s (TPOT <= 10.35 ms). Weight reads alone take 9.3 ms; GEMVs already run at
-87-98% of the roofline, so the remaining ~2.4 ms is small ops + launch overhead.
+Target >= 96.6 tok/s (90%): **reached** (sub-step 5b) and kept. Long prompt (972 tok): 97.9 tok/s
+(94.1%). Peak VRAM 3.81 / 3.84 GiB. Full suite: 197 passed.
 
 How things work now (so nothing has to be rediscovered):
 - `build_model(dir, device, dtype, engine=None)` = phase 1 reference (mirrors HF, bit-identical
-  tests). `engine=EngineConfig()` = engine path; every optimization is a flag in
-  `qengine/config.py::EngineConfig` (`fuse_weights`, `attention_backend`). New optimizations of
-  sub-steps 5-6 get their own flag, default on.
-- Engine correctness = `tests/test_kv_cache.py` (engine vs reference: 0.6B fp32 with the torch
-  attention backend, bound 1e-3; 1.7B bf16 greedy with the near-tie rule; models loaded one after
-  another). Every sub-step must keep it green. Near-tie helpers: `qengine/model/compare.py`.
-- Speed: `benchmarks/engine_bench.py --label <name> [--long] [--disable <flag>] [--attention x]`.
-  Contributions are measured with **interleaved A/B runs** in one session (separate runs drift by
-  ~0.3 ms). Run each benchmark invocation as its own command: a loop of 8 runs exceeds the
-  2-minute tool timeout.
-- Results table + A/B notes: `docs/BENCHMARKS.md` (phase 2 section). Plan deviations: section 8.
+  tests). `engine=EngineConfig()` = engine path. Flags in `qengine/config.py::EngineConfig`:
+  `fuse_weights`, `attention_backend` (flashinfer|torch), `norm_backend` (triton|torch|flashinfer),
+  `qk_norm_rope_backend` (triton|torch), `act_backend` (triton|torch|flashinfer), `cuda_graph`
+  (needs attention_backend=flashinfer). Defaults = fastest correct config.
+- Our kernels: `qengine/kernels/` (add_rmsnorm, qk_norm_rope (also writes K/V into the cache at GPU
+  positions), silu_mul). All launch with `enable_fp_fusion=False` and use torch's sum*(1/N): HF's
+  bf16 rounding points are kept (see change log 5b: FMA contraction found in the PTX).
+- Decode: `qengine/engine/generate.py` (prefill eager; decode = graph replay when cuda_graph),
+  `qengine/engine/cuda_graph.py` (DecodeGraph: capture, plan/replay, address guard, weakref to the
+  cache), `qengine/cache/kv_cache.py` (contiguous cache + paged view, FlashInfer
+  BatchDecodeWithPagedKVCacheWrapper, `plan_decode`, `store_at`).
+- Correctness: `tests/test_kv_cache.py` (0.6B fp32 eager torch path bound 1e-3; 1.7B greedy with the
+  "engine" near-tie rule; 972-position average accuracy vs HF fp32 <= reference's),
+  `tests/test_fused_kernels.py` (per-kernel, real activations vs fp64 ideal),
+  `tests/test_static_memory.py` (eager: prompt-only H2D; graph: zero allocator calls over 100
+  steps, H2D = 4 plan copies/step, graph == eager). Rules: plan section 8 + entries after this section.
+- Speed: `benchmarks/engine_bench.py --label X [--long] [--disable cuda_graph ...] [--set field=value]`;
+  contributions by interleaved A/B, one run per command, laptop on AC
+  (`cat /sys/class/power_supply/ADP0/online` = 1). Op-level: `benchmarks/fused_kernels_bench.py`.
+- Profiling: `scripts/profile_decode.py record|analyse|timing` (nsys 2026.1.3 works; reports in
+  git-ignored `profiles/`; SQLite tables NVTX_EVENTS, CUPTI_ACTIVITY_KIND_KERNEL, StringIds).
+- Results: `docs/BENCHMARKS.md` (phase 2 table + A/B notes for every sub-step, nsys table).
 
-Sub-step 5 plan details:
-- Per layer today: residual add + RMSNorm = ~7 torch kernels (twice per layer), QK-Norm + RoPE =
-  ~12, SiLU x mul = 2. Measured ~1680 kernels / ~1750 allocations per decode step (eager).
-- Compare (a) `torch.compile` on the layer pieces, (b) FlashInfer `norm.fused_add_rmsnorm`,
-  `norm.fused_qk_rmsnorm_rope` (check its RoPE layout = NeoX and cos/sin source), `activation.silu_and_mul`,
-  (c) our Triton fused residual-add + RMSNorm. Tolerance: every element within 1 bf16 step of the
-  torch result (plan section 6). Mind HF's cast order (fp32 math, cast, then weight multiply) and
-  that fused add+norm also returns the new residual in bf16.
-
-Known issue for sub-step 6: `single_decode_with_kv_cache` takes a cache slice whose length grows
-every step, which a CUDA graph cannot capture (fixed shapes/addresses). Likely solution: FlashInfer's
-graph-capable paged decode wrapper over the contiguous cache (pages = consecutive blocks) or a
-fixed-shape plan; decide by measurement in sub-step 6. The literal "zero allocator calls over 100
-decode steps" criterion is tested there (graph replay).
+Sub-step 7 to do (then phase end protocol, CLAUDE.md 5.3, and STOP):
+1. Per-kernel table of one graph decode step from nsys (kernel, count, time, bytes, GB/s):
+   GEMVs (q/k/v fused 4096x2048, o 2048x2048, gate_up 12288x2048, down 2048x6144, lm_head
+   151936x2048) bytes = weight bytes; compare with the 370 GB/s roofline. Known: 113 GEMVs =
+   9.54 ms (~97.5%); FlashInfer paged decode ~4.7 us/layer at ctx 100; our kernels ~1 us each.
+   Note nsys --cuda-graph-trace=node inflates per-kernel times slightly; say so.
+2. BENCHMARKS: contribution table of all sub-steps (1..6) in one place.
+3. `docs/phase-2.md` in the CLAUDE.md 6 format (summary, problem, idea + diagrams, alternatives,
+   decisions, code tour, flow, measurements, try it yourself, open questions).
+   Open questions to list: QK kernel slow at prefill (1 warp per token-head; 2x torch.compile at
+   T=972), graph only for bs=1 decode (phase 3: several batch sizes), plan() H2D per step,
+   CUDA-graph gain small because GPU-bound; remaining gap to ceiling = GEMV efficiency + ~170
+   small kernels.
+4. `scripts/demo_phase2.py` the user can run (chat prompt, streams tokens, prints tok/s and the
+   eager-vs-graph comparison), `requirements.lock` update (`uv pip freeze --python .venv/bin/python`),
+   README status, glossary check.
+5. 3-5 comprehension questions in Turkish, no answers until "cevapları göster". Stop.
 
 Environment notes: the user's shell has another virtualenv active (`VIRTUAL_ENV=~/ai/.venv`);
 `uv run` ignores it, but `uv pip freeze` needs `--python .venv/bin/python`. FlashInfer JIT-builds
 new kernels on first use (prints "Building JIT module"; minutes the first time, cached after).
+Never wait with `pgrep -f <pattern>` inside the command containing the pattern (self-match).
 
 **2026-12-16, sub-step 5: tolerance for fused kernels and the engine near-tie rule (approved by
 the user, option A).** Measured on a real 1.7B prefill (972 tokens, residual outliers ~15000):
