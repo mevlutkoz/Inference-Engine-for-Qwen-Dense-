@@ -186,3 +186,30 @@ decode steps" criterion is tested there (graph replay).
 Environment notes: the user's shell has another virtualenv active (`VIRTUAL_ENV=~/ai/.venv`);
 `uv run` ignores it, but `uv pip freeze` needs `--python .venv/bin/python`. FlashInfer JIT-builds
 new kernels on first use (prints "Building JIT module"; minutes the first time, cached after).
+
+**2026-12-16, sub-step 5: tolerance for fused kernels and the engine near-tie rule (approved by
+the user, option A).** Measured on a real 1.7B prefill (972 tokens, residual outliers ~15000):
+our Triton add+RMSNorm differs from eager torch in a few dozen of 2M elements per call, by up
+to **2** bf16 steps (criterion said 1). Cause: (1) a different fp32 summation order of the 2048
+squares moves the normalized value by 1 bf16 step in rare cases (torch's internal reduction
+order cannot be reproduced); (2) the weight multiply rounds again (double rounding; gains reach
+~150), turning 1 step into up to 2. Accuracy against an fp64-ideal result (exact variance, same
+bf16 roundings as HF) over 111M elements: **torch 655 mismatches, Triton 582**, so the kernel is
+not less accurate, it rounds differently. The engine greedy test then diverged on long_doc at
+step 9 with a reference top-2 gap of 2 bf16 steps (fp32 gap 0.40 < bf16 error 0.42): not a
+near-tie under the phase 1 rule. Every fusion option (Triton, FlashInfer, torch.compile) faces
+this, because none reproduces eager torch's reduction order.
+New criteria:
+- *Fused norm vs torch:* every output element within **2** bf16 steps, AND on real model
+  activations the number of elements that differ from the fp64-ideal result must not exceed
+  torch's own count (`tests/test_fused_kernels.py`).
+- *Engine vs reference greedy (`test_kv_cache.py`), "engine" rule:* a divergence is accepted if
+  |fp32 gap| <= the REFERENCE's measured bf16 error at that position AND our bf16 error <= the
+  reference's. The budget comes only from the reference, so a buggy engine cannot enlarge it
+  (the phase 1 rule took the max of both sides). Phase 1 tests (reference vs HF) keep the phase
+  1 rule unchanged.
+- Evidence the new rule still catches bugs: eps 100x too large in the fused kernel fails 3 of 4
+  prompts (our error 1.5-2.2x the reference's). The phase 1 rule would have PASSED one_token
+  for that mutant (its error budget was widened by the buggy side). With the correct kernel all
+  three divergences pass with our error below the reference's (0.08 vs 0.13, 0.16 vs 0.42,
+  0.36 vs 0.42).

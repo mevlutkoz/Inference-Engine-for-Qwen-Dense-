@@ -51,6 +51,7 @@ def main() -> None:
     ap.add_argument("--long", action="store_true", help="~1000-token prompt (project CLAUDE.md)")
     ap.add_argument("--disable", nargs="*", default=[], help="EngineConfig flags to turn off (A/B tests)")
     ap.add_argument("--attention", default=None, help="override EngineConfig.attention_backend")
+    ap.add_argument("--norm", default=None, help="override EngineConfig.norm_backend")
     args = ap.parse_args()
     assert args.reps >= 5
 
@@ -63,7 +64,8 @@ def main() -> None:
     prompt = tok.encode_chat([{"role": "user", "content": content}], enable_thinking=False)
 
     model, _ = build_model(model_dir, "cuda", torch.bfloat16, engine=EngineConfig(
-        **{f: False for f in args.disable}, **({"attention_backend": args.attention} if args.attention else {})))
+        **{f: False for f in args.disable}, **({"attention_backend": args.attention} if args.attention else {}),
+        **({"norm_backend": args.norm} if args.norm else {})))
     print(f"engine: {model.engine}")
     cache = KVCache(model.cfg, args.max_len, "cuda", torch.bfloat16)
     run = lambda n: generate(model, cache, prompt, n, tok.eos_token_ids, ignore_eos=True)  # noqa: E731

@@ -198,24 +198,42 @@ class NearTieVerdict:
     bf16_gap: float     # reference top-2 gap (bf16)
     bf16_step: float    # bf16 resolution there
     fp32_gap: float     # fp32 logit(ref) - logit(ours)
-    bf16_error: float   # measured max |bf16 - fp32| over the fp32 top-50, both sides
+    ours_error: float   # max |ours - fp32| over the fp32 top-50 tokens
+    ref_error: float    # max |ref - fp32| over the fp32 top-50 tokens
+    rule: str = "phase1"
+
+    @property
+    def bf16_error(self) -> float:
+        """Phase 1 rule's error budget: the measured bf16 error of either side."""
+        return max(self.ours_error, self.ref_error)
 
     @property
     def ok(self) -> bool:
-        return self.bf16_gap <= self.bf16_step and abs(self.fp32_gap) <= self.bf16_error
+        if self.rule == "phase1":
+            return self.bf16_gap <= self.bf16_step and abs(self.fp32_gap) <= self.bf16_error
+        # "engine" rule (phase 2 change log, sub-step 5): for kernels that round differently
+        # from HF (fused norms), the reference's top-2 gap may exceed one bf16 step. Instead:
+        #  (1) fp32 says the two tokens are closer than the REFERENCE's own bf16 noise here, so
+        #      bf16 HF picking its token was itself luck; the budget never comes from our side,
+        #      a buggy engine cannot widen it;
+        #  (2) our logits are no noisier than the reference's at this position.
+        return abs(self.fp32_gap) <= self.ref_error and self.ours_error <= self.ref_error
 
     def __str__(self) -> str:
         return (f"step {self.step}: ours {self.ours} vs ref {self.ref}; bf16 gap {self.bf16_gap:.4f} "
-                f"(step {self.bf16_step:.4f}); fp32 gap {self.fp32_gap:+.4f} (bf16 error {self.bf16_error:.4f}) "
+                f"(step {self.bf16_step:.4f}); fp32 gap {self.fp32_gap:+.4f}; bf16 error ours "
+                f"{self.ours_error:.4f} ref {self.ref_error:.4f} [{self.rule} rule] "
                 f"-> {'near-tie' if self.ok else 'NOT a near-tie'}")
 
 
-def near_tie_verdict(step, ours_tok, ref_tok, ours_logits, ref_logits, fp32_logits) -> NearTieVerdict:
-    """Phase 1 rule: (1) reference bf16 top-2 gap within one bf16 step AND (2) fp32 gap between
-    the two competing tokens below the bf16 error measured at this position."""
+def near_tie_verdict(step, ours_tok, ref_tok, ours_logits, ref_logits, fp32_logits, rule="phase1") -> NearTieVerdict:
+    """phase1 rule: (1) reference bf16 top-2 gap within one bf16 step AND (2) fp32 gap between
+    the two competing tokens below the bf16 error measured at this position.
+    engine rule: see NearTieVerdict.ok."""
+    assert rule in ("phase1", "engine")
     top2 = ref_logits.topk(2).values
     top = fp32_logits.topk(50).indices
-    err = max((ours_logits[top] - fp32_logits[top]).abs().max().item(),
-              (ref_logits[top] - fp32_logits[top]).abs().max().item())
+    ours_err = (ours_logits[top] - fp32_logits[top]).abs().max().item()
+    ref_err = (ref_logits[top] - fp32_logits[top]).abs().max().item()
     return NearTieVerdict(step, ours_tok, ref_tok, (top2[0] - top2[1]).item(), bf16_ulp(top2[0]).item(),
-                          (fp32_logits[ref_tok] - fp32_logits[ours_tok]).item(), err)
+                          (fp32_logits[ref_tok] - fp32_logits[ours_tok]).item(), ours_err, ref_err, rule)

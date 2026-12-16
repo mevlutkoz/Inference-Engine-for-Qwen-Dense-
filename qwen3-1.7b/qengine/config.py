@@ -109,7 +109,12 @@ class EngineConfig:
     fuse_weights: bool = True  # one qkv_proj and one gate_up_proj GEMM instead of 3 and 2
     # "flashinfer" (bf16/fp16 kernels) or "torch" (our matmul attention; also runs in fp32).
     attention_backend: str = "flashinfer"
+    # residual add + RMSNorm: "triton" (our fused kernel, qengine/kernels/add_rmsnorm.py) or
+    # "torch" (eager ops, ~9 kernels per norm).
+    norm_backend: str = "triton"
 
     def __post_init__(self):
         if self.attention_backend not in ("flashinfer", "torch"):
             raise ValueError(f"unknown attention_backend {self.attention_backend!r}")
+        if self.norm_backend not in ("triton", "torch"):
+            raise ValueError(f"unknown norm_backend {self.norm_backend!r}")

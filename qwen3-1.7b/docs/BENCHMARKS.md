@@ -95,6 +95,7 @@ Target: >= 96.6 tok/s (90%).
 | 2. Static memory (RoPE table, token stays on GPU, copy-free GQA, no decode mask) | 16.72 ms | 14.15 ms | 70.7 | 65.9% | 14.26 ms (70.1 tok/s, 67.4%) | 3.68 / 3.80 GiB |
 | 3. Fused qkv_proj + gate_up_proj (single run) | 16.70 ms | 14.46 ms | 69.2 | 64.5% | 14.11 ms (70.9 tok/s, 68.1%) | 3.68 / 3.80 GiB |
 | 4. FlashInfer attention (prefill + decode) | 12.56 ms | 11.75 ms | 85.1 | 79.4% | 12.02 ms (83.2 tok/s, 80.0%) | 3.68 / 3.73 GiB |
+| 5a. Triton fused residual-add + RMSNorm | 11.99 ms | 11.23 ms | 89.0 | 83.0% | 11.79 ms (84.8 tok/s, 81.6%) | 3.68 / 3.73 GiB |
 
 **Run-to-run noise.** Separate runs of the same code differ by up to ~0.3 ms TPOT (GPU clock and
 temperature). Sub-step 3's single run looked *slower* than sub-step 2 (14.46 vs 14.15 ms); an
@@ -128,3 +129,15 @@ and kernel launches, the target of sub-steps 5 and 6.
 
 The decode gain at short context is mostly *fewer kernels* (1 FlashInfer kernel per layer instead
 of ~8 torch ops with their allocations), not attention math: at ctx ~87 the KV read is only ~10 MB.
+
+**Sub-step 5a A/B** (`--norm triton|torch`, interleaved, 2 rounds each, on AC power):
+
+| Prompt | Triton TTFT / TPOT | torch TTFT / TPOT | Gain |
+|---|---|---|---|
+| 23 tokens | 11.97 / 11.22, 12.01 / 11.30 ms | 12.54 / 11.97, 12.73 / 12.19 ms | TPOT -0.8 ms (-7%), TTFT -0.6 ms |
+| 972 tokens | 97.92 / 11.40, 98.02 / 11.40 ms | 101.11 / 11.93, 100.43 / 11.90 ms | TPOT -0.5 ms, TTFT -2.8 ms |
+
+56 add+norm calls per step x ~9 eager kernels -> 56 kernels: ~450 fewer launches per decode step.
+The standard long-prompt run (11.79 ms) was taken later than the A/B pairs; the ~0.4 ms gap is
+run-to-run drift (see the noise note above), which is why contributions come from A/B pairs.
+Note: an earlier A/B attempt on 2026-12-16 ran on battery (14-15 ms TPOT); discarded.

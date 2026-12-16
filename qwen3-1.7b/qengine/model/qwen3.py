@@ -169,9 +169,10 @@ class Qwen3DecoderLayer(nn.Module):
     def __init__(self, cfg: Qwen3Config, layer_idx: int = 0, engine: EngineConfig | None = None):
         super().__init__()
         fused = engine is not None and engine.fuse_weights
-        self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        norm_backend = engine.norm_backend if engine is not None else "torch"
+        self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, norm_backend)
         self.self_attn = Qwen3Attention(cfg, layer_idx, engine)
-        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, norm_backend)
         self.mlp = SwiGLUMLP(cfg.hidden_size, cfg.intermediate_size, fused)
 
     def forward(
@@ -184,13 +185,36 @@ class Qwen3DecoderLayer(nn.Module):
         x = x + self.mlp(self.post_attention_layernorm(x))
         return x
 
+    def forward_residual(
+        self, x: torch.Tensor, residual: torch.Tensor | None, cos: torch.Tensor, sin: torch.Tensor,
+        kv_cache: KVCache, start_pos: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Engine path: same math as forward(), regrouped so every residual add sits right
+        before a norm and the two can run as one fused kernel (the vLLM / SGLang layout).
+
+            forward():           x = x + attn(norm1(x));      x = x + mlp(norm2(x))
+            forward_residual():  x, r = add_norm1(x, r);  x = attn(x);  x, r = add_norm2(x, r);  x = mlp(x)
+
+        Here x is a branch OUTPUT that has not been added yet; the add happens at the start of
+        the next norm (the next layer's input_layernorm, or the final model norm). Layer 0 has
+        nothing to add: the embedding output becomes the residual stream as it is.
+        """
+        if residual is None:
+            residual = x
+            x = self.input_layernorm.first_forward(x)
+        else:
+            x, residual = self.input_layernorm.add_forward(x, residual)
+        x = self.self_attn(x, cos, sin, kv_cache, start_pos)
+        x, residual = self.post_attention_layernorm.add_forward(x, residual)
+        return self.mlp(x), residual
+
 
 class Qwen3Model(nn.Module):
     def __init__(self, cfg: Qwen3Config, engine: EngineConfig | None = None):
         super().__init__()
         self.embed_tokens = VocabEmbedding(cfg.vocab_size, cfg.hidden_size)
         self.layers = nn.ModuleList(Qwen3DecoderLayer(cfg, i, engine) for i in range(cfg.num_hidden_layers))
-        self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, engine.norm_backend if engine else "torch")
         self.rotary_emb = RotaryEmbedding(cfg.head_dim, cfg.rope_theta)
 
     def forward(
@@ -204,9 +228,17 @@ class Qwen3Model(nn.Module):
             cos, sin = self.rotary_emb.table_slice(start_pos, input_ids.shape[0])
         else:
             cos, sin = self.rotary_emb(positions, x.dtype)
+        if kv_cache is None:
+            # Phase 1 reference path, op by op like HF.
+            for layer in self.layers:
+                x = layer(x, cos, sin, kv_cache, start_pos)
+            return self.norm(x)
+        residual = None
         for layer in self.layers:
-            x = layer(x, cos, sin, kv_cache, start_pos)
-        return self.norm(x)
+            x, residual = layer.forward_residual(x, residual, cos, sin, kv_cache, start_pos)
+        # The last MLP output still has to be added to the stream: the final norm does it.
+        x, _ = self.norm.add_forward(x, residual)
+        return x
 
 
 class Qwen3ForCausalLM(nn.Module):

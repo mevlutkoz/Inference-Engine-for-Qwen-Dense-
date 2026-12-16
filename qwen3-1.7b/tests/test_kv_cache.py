@@ -144,6 +144,6 @@ def test_bf16_greedy_matches_reference(bf16_runs, prompt):
         assert a.tokens == b.tokens
         print(f"{prompt}: identical ({len(a.tokens)} tokens)")
         return
-    v = near_tie_verdict(first, a.tokens[first], b.tokens[first], a.step_logits[first], b.step_logits[first], fp32[prompt])
+    v = near_tie_verdict(first, a.tokens[first], b.tokens[first], a.step_logits[first], b.step_logits[first], fp32[prompt], rule="engine")
     print(f"{prompt}: {v}")
     assert v.ok
