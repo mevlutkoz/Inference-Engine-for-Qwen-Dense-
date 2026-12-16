@@ -104,6 +104,8 @@ class Qwen3Attention(nn.Module):
         super().__init__()
         self.layer_idx = layer_idx  # which slab of the KV cache this layer owns
         self.fused = engine is not None and engine.fuse_weights
+        # The Triton QK-Norm + RoPE kernel works in place on the fused qkv GEMM output.
+        self.triton_qk = self.fused and engine.qk_norm_rope_backend == "triton"
         self.attn_fn = (
             flashinfer_attention if engine is not None and engine.attention_backend == "flashinfer"
             else cached_attention
@@ -129,11 +131,21 @@ class Qwen3Attention(nn.Module):
         self.q_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps)
         self.k_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps)
 
-    def forward(
+    def qkv_proj_norm_rope(
         self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
-        kv_cache: KVCache | None = None, start_pos: int = 0,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Projections, QK-Norm and RoPE: returns q [T, Hq, D], k, v [T, Hkv, D]."""
         T = x.shape[0]
+        if self.triton_qk:
+            from qengine.kernels.qk_norm_rope import qk_norm_rope_
+
+            qkv = self.qkv_proj(x)
+            # One kernel: per head, normalize then rotate, written back into qkv.
+            qk_norm_rope_(qkv, self.q_norm.weight, self.k_norm.weight, cos, sin,
+                          self.num_heads, self.num_kv_heads, self.q_norm.eps)
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            return (q.view(T, self.num_heads, self.head_dim), k.view(T, self.num_kv_heads, self.head_dim),
+                    v.view(T, self.num_kv_heads, self.head_dim))
         if self.fused:
             q, k, v = self.qkv_proj(x).split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             # split() returns NON-contiguous views (row stride 4096, not 2048). view() is still
@@ -152,6 +164,14 @@ class Qwen3Attention(nn.Module):
         # give different numbers.
         q = apply_rope(self.q_norm(q), cos, sin)
         k = apply_rope(self.k_norm(k), cos, sin)
+        return q, k, v
+
+    def forward(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+        kv_cache: KVCache | None = None, start_pos: int = 0,
+    ) -> torch.Tensor:
+        T = x.shape[0]
+        q, k, v = self.qkv_proj_norm_rope(x, cos, sin)
 
         if kv_cache is not None:
             # Save this step's K/V (already normalized and rotated: RoPE is applied once, at
@@ -173,7 +193,8 @@ class Qwen3DecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, norm_backend)
         self.self_attn = Qwen3Attention(cfg, layer_idx, engine)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, norm_backend)
-        self.mlp = SwiGLUMLP(cfg.hidden_size, cfg.intermediate_size, fused)
+        act = engine.act_backend if engine is not None else "torch"
+        self.mlp = SwiGLUMLP(cfg.hidden_size, cfg.intermediate_size, fused, act)
 
     def forward(
         self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,

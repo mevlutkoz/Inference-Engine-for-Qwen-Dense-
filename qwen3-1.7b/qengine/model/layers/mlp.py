@@ -8,9 +8,10 @@ from torch import nn
 
 
 class SwiGLUMLP(nn.Module):
-    def __init__(self, hidden_size: int, intermediate_size: int, fused: bool = False):
+    def __init__(self, hidden_size: int, intermediate_size: int, fused: bool = False, act_backend: str = "torch"):
         super().__init__()
         self.fused = fused
+        self.triton_act = fused and act_backend == "triton"  # the kernel reads the gate_up output
         if fused:
             # gate and up both read x: one [2 x 6144, 2048] GEMM reads x once and launches one
             # kernel. Rows 0..6143 = gate_proj, rows 6144.. = up_proj (filled by the loader).
@@ -24,6 +25,10 @@ class SwiGLUMLP(nn.Module):
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.triton_act:
+            from qengine.kernels.silu_mul import silu_mul
+
+            return self.down_proj(silu_mul(self.gate_up_proj(x)))
         if self.fused:
             gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
             return self.down_proj(F.silu(gate) * up)

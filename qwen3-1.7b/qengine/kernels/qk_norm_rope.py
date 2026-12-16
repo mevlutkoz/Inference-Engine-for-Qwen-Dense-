@@ -1,0 +1,86 @@
+"""Fused QK-Norm + RoPE, in place on the fused qkv GEMM output (phase 2, sub-step 5b).
+
+Eager torch per layer: q_norm (~8 kernels) + RoPE on q (~6: two muls, slice, neg, cat, add)
+and the same for k: ~28 tiny kernels, each reading and writing a whole q or k tensor. Here one
+program handles one head of one token: it loads the head's 128 numbers once, normalizes and
+rotates them in registers, and writes them back where they came from.
+
+Layout of one qkv row (Qwen3-1.7B: 16 q heads, 8 k heads, 8 v heads, head_dim 128):
+
+    | q0 | q1 | ... | q15 | k0 | ... | k7 | v0 | ... | v7 |
+      <-- program (t, 0..15) -->  <- (t, 16..23) ->   untouched (V has no norm, no RoPE)
+
+q and k heads sit next to each other, so "head h" is at offset h * head_dim for both: one
+launch covers all 24 heads; only the norm weight differs (q_norm vs k_norm).
+
+Op order mirrors HF exactly (every torch bf16 op = fp32 math + one rounding):
+    n   = bf16( w * bf16( x * rsqrt(mean(x^2) + eps) ) )       per head, fp32 statistics
+    out = bf16( bf16(n * cos) + bf16(rotate_half(n) * sin) )   rotate_half([a|b]) = [-b|a]
+Only the order of the 128-term sum of squares can differ from torch.
+"""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _qk_norm_rope_kernel(
+    qkv_ptr, qw_ptr, kw_ptr, cos_ptr, sin_ptr,
+    stride_tok, stride_cos, n_q_heads, eps, inv_dim,
+    HEAD_DIM: tl.constexpr,
+):
+    tok = tl.program_id(0)
+    head = tl.program_id(1)  # 0..n_q_heads-1 = q heads, then the k heads
+    HALF: tl.constexpr = HEAD_DIM // 2
+    offs = tl.arange(0, HALF)
+    base = qkv_ptr + tok * stride_tok + head * HEAD_DIM
+
+    # NeoX pairing: element j rotates with element j + 64, so load the two halves separately.
+    x1 = tl.load(base + offs)
+    x2 = tl.load(base + HALF + offs)
+    dt = x1.dtype
+    f1, f2 = x1.to(tl.float32), x2.to(tl.float32)
+
+    # RMSNorm over the whole head (both halves). torch's mean() multiplies the sum by a fp32
+    # 1/N; a Triton `/` would compile to an approximate division (div.approx.f32).
+    var = (tl.sum(f1 * f1, axis=0) + tl.sum(f2 * f2, axis=0)) * inv_dim
+    rs = tl.rsqrt(var + eps)
+    is_q = head < n_q_heads
+    w1 = tl.where(is_q, tl.load(qw_ptr + offs), tl.load(kw_ptr + offs)).to(tl.float32)
+    w2 = tl.where(is_q, tl.load(qw_ptr + HALF + offs), tl.load(kw_ptr + HALF + offs)).to(tl.float32)
+    n1 = (w1 * (f1 * rs).to(dt).to(tl.float32)).to(dt).to(tl.float32)  # cast, then weight (HF)
+    n2 = (w2 * (f2 * rs).to(dt).to(tl.float32)).to(dt).to(tl.float32)
+
+    # RoPE with this token's row of the precomputed table (already in the model dtype, as HF).
+    c1 = tl.load(cos_ptr + tok * stride_cos + offs).to(tl.float32)
+    c2 = tl.load(cos_ptr + tok * stride_cos + HALF + offs).to(tl.float32)
+    s1 = tl.load(sin_ptr + tok * stride_cos + offs).to(tl.float32)
+    s2 = tl.load(sin_ptr + tok * stride_cos + HALF + offs).to(tl.float32)
+    # first half:  x1*cos1 + (-x2)*sin1      second half:  x2*cos2 + x1*sin2
+    o1 = ((n1 * c1).to(dt).to(tl.float32) + (-n2 * s1).to(dt).to(tl.float32)).to(dt)
+    o2 = ((n2 * c2).to(dt).to(tl.float32) + (n1 * s2).to(dt).to(tl.float32)).to(dt)
+    # In place is safe: every program reads and writes only its own 128 numbers.
+    tl.store(base + offs, o1)
+    tl.store(base + HALF + offs, o2)
+
+
+def qk_norm_rope_(
+    qkv: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor,
+    cos: torch.Tensor, sin: torch.Tensor, n_q_heads: int, n_kv_heads: int, eps: float,
+) -> None:
+    """In place on qkv [T, (Hq + 2*Hkv) * D]: q and k heads normalized and rotated, v untouched.
+    cos, sin: [T, D], row t = position of token t."""
+    T = qkv.shape[0]
+    D = q_weight.shape[0]
+    assert qkv.dim() == 2 and qkv.stride(-1) == 1 and qkv.shape[1] == (n_q_heads + 2 * n_kv_heads) * D
+    assert cos.shape == (T, D) and sin.shape == (T, D) and cos.stride() == sin.stride() and cos.stride(-1) == 1
+    assert D % 2 == 0 and (D & (D - 1)) == 0, "head_dim must be a power of two (tl.arange)"
+    _qk_norm_rope_kernel[(T, n_q_heads + n_kv_heads)](
+        qkv, q_weight, k_weight, cos, sin,
+        qkv.stride(0), cos.stride(0), n_q_heads, eps, 1.0 / D,
+        HEAD_DIM=D, num_warps=1,  # 64 elements per half: one warp, 2 per thread
+        enable_fp_fusion=False,   # keep every bf16 rounding HF has (see kernels/__init__.py)
+    )

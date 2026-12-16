@@ -147,7 +147,9 @@ Read this section first when resuming phase 2 in a new session.
 | 2. Static memory | done | d8fae05 | 70.7 tok/s (65.9%) |
 | 3. Fused qkv / gate_up + `EngineConfig` + packed loader | done | ecbeae2 | A/B -0.5 ms TPOT |
 | 4. FlashInfer prefill + decode | done | 57940db | **85.1 tok/s (79.4%)**, TPOT 11.75 ms |
-| 5. Fused kernels (torch.compile vs FlashInfer vs own Triton) | **next** | | |
+| 5a. Triton add+RMSNorm | done | c21cc9e | 89.0 tok/s (83.0%) |
+| 5b. Triton QK-Norm+RoPE, SiLU x mul | done | (this commit) | **99.4 tok/s (92.6%)** |
+| 5c. Comparison vs torch.compile / FlashInfer fused ops, defaults | **next** | | |
 | 6. CUDA graph for decode (+ nsys before/after) | todo | | |
 | 7. Profiling, docs/phase-2.md, demo, questions | todo | | |
 
@@ -213,3 +215,22 @@ New criteria:
   for that mutant (its error budget was widened by the buggy side). With the correct kernel all
   three divergences pass with our error below the reference's (0.08 vs 0.13, 0.16 vs 0.42,
   0.36 vs 0.42).
+
+**2026-12-16, sub-step 5b: two refinements of the sub-step 5a rule (approved by the user).**
+1. *RoPE outputs are compared at pair scale.* The Triton QK-Norm + RoPE kernel differs from eager
+   torch by at most 2 bf16 steps when the step is taken at the magnitude of the rotated pair
+   sqrt(x_j^2 + x_{j+64}^2); per single output it reached 128 "steps", always on near-zero
+   outputs where a*cos - b*sin nearly cancels (the absolute error is set by |a|, |b|). Accuracy
+   vs fp64-ideal on 43M real q/k elements: torch 239 mismatches, Triton 229.
+2. *The engine rule's "our error <= reference error at the divergence position" is replaced by an
+   average over all positions.* At one position the comparison is a coin flip when both sides are
+   equally accurate: with all Triton kernels, long_doc step 9 had 0.4279 vs 0.4231 (+1%). New:
+   `test_bf16_engine_not_noisier_than_reference` teacher-forces the 972-token long_doc prompt and
+   requires mean_positions max_top50 |bf16 - fp32| of the engine <= that of the phase 1 reference.
+   Measured: reference 0.265, engine with torch kernels 0.182, all Triton kernels 0.187, eps x100
+   mutant 0.292 (fails, 1.10x; also fails the real-activation kernel test with 524291 vs 345
+   fp64-ideal mismatches). The divergence rule keeps |fp32 gap| <= the reference's bf16 error.
+Also found while writing 5b: Triton's default FMA contraction merged HF's bf16(a*cos) +
+bf16(b*sin) into one fma.rn.bf16x2 (seen in the PTX), skipping a rounding (~9% of outputs off by
+1 step), and `/ N` compiled to div.approx.f32. All our kernels now pass enable_fp_fusion=False
+and multiply by a host-computed fp32 1/N like torch's mean().

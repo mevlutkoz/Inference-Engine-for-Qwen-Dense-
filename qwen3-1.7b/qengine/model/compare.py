@@ -190,6 +190,30 @@ def hf_fp32_last_logits(model_dir: str | Path, prefixes: list[list[int]]) -> lis
     return out
 
 
+def hf_fp32_topk_all_positions(model_dir: str | Path, ids: list[int], k: int = 50) -> tuple[torch.Tensor, torch.Tensor]:
+    """HF fp32 (TF32 off) logits at EVERY position of `ids`, reduced to the top-k token ids and
+    their logits ([T, k] each, on the GPU). The LM head runs in chunks: full fp32 logits of
+    1000 positions would be 0.6 GB on top of the 6.4 GiB model."""
+    from transformers import AutoModelForCausalLM
+
+    with strict_fp32():
+        model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32, attn_implementation="eager")
+        model = model.to("cuda").eval()
+        with torch.no_grad():
+            hidden = model.model(torch.tensor([ids], device="cuda"), use_cache=False).last_hidden_state[0]
+            parts = [model.lm_head(c).topk(k, dim=-1) for c in hidden.split(128)]
+            values = torch.cat([p.values for p in parts])
+            indices = torch.cat([p.indices for p in parts])
+    del hidden, parts
+    _free(model)
+    return indices, values
+
+
+def per_position_error(logits: torch.Tensor, top_idx: torch.Tensor, top_val: torch.Tensor) -> torch.Tensor:
+    """[T]: max |logit - fp32 logit| over the fp32 top-k tokens of each position."""
+    return (logits.float().gather(1, top_idx) - top_val).abs().max(-1).values
+
+
 @dataclass
 class NearTieVerdict:
     step: int
@@ -211,13 +235,13 @@ class NearTieVerdict:
     def ok(self) -> bool:
         if self.rule == "phase1":
             return self.bf16_gap <= self.bf16_step and abs(self.fp32_gap) <= self.bf16_error
-        # "engine" rule (phase 2 change log, sub-step 5): for kernels that round differently
-        # from HF (fused norms), the reference's top-2 gap may exceed one bf16 step. Instead:
-        #  (1) fp32 says the two tokens are closer than the REFERENCE's own bf16 noise here, so
-        #      bf16 HF picking its token was itself luck; the budget never comes from our side,
-        #      a buggy engine cannot widen it;
-        #  (2) our logits are no noisier than the reference's at this position.
-        return abs(self.fp32_gap) <= self.ref_error and self.ours_error <= self.ref_error
+        # "engine" rule (phase 2 change log, sub-steps 5a/5b): for kernels that round differently
+        # from HF (fused norms), the reference's top-2 gap may exceed one bf16 step. Accepted
+        # if fp32 says the two tokens are closer than the REFERENCE's own bf16 noise here: bf16
+        # HF picking its token was itself luck. The budget never comes from our side, so a
+        # buggy engine cannot widen it. That the engine is not noisier than the reference is
+        # checked over ~1000 positions in test_kv_cache.py (a single position is a coin flip).
+        return abs(self.fp32_gap) <= self.ref_error
 
     def __str__(self) -> str:
         return (f"step {self.step}: ours {self.ours} vs ref {self.ref}; bf16 gap {self.bf16_gap:.4f} "

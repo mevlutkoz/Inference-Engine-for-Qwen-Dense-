@@ -6,6 +6,10 @@ Tolerance (phase-2 plan, section 8, sub-step 5 entry; replaces "1 bf16 step"):
     rounds again and can turn that into 2 steps of the output (measured on real activations);
   * on real model activations, no more elements may differ from the fp64-ideal result than
     torch's own output does: the kernel may round differently, never less accurately.
+  * RoPE outputs (QK-Norm + RoPE): the 2 steps are counted at the magnitude of the rotated
+    PAIR (x_j, x_j+64), not of the single output. RoPE outputs a*cos - b*sin; where the two
+    terms nearly cancel, an output can be tiny while its rounding error is set by |a|, |b|
+    (measured: 2.00 steps at pair scale, but up to 128 "steps" of a near-zero output).
 A real bug (wrong eps, weight multiplied in the wrong place, residual not added) is caught by
 the second check and by the engine greedy test.
 """
@@ -37,6 +41,15 @@ def _torch_add_rmsnorm(x, res, w):
     norm.weight.data.copy_(w)
     h = x + res  # the eager bf16 residual add of the decoder layer
     return norm(h), h
+
+
+def _rope_pair_steps(out, ref):
+    """|out - ref| in bf16 steps at the magnitude of each rotated pair (NeoX: j with j + D/2)."""
+    r = ref.float()
+    half = r.shape[-1] // 2
+    pair = torch.sqrt(r[..., :half] ** 2 + r[..., half:] ** 2)
+    pair = torch.cat([pair, pair], dim=-1)
+    return (out.float() - r).abs() / bf16_ulp(pair)
 
 
 def _check(out, ref, dtype):
@@ -105,7 +118,7 @@ def test_triton_add_rmsnorm_real_activations(monkeypatch):
 
     tok = Qwen3Tokenizer("models/Qwen3-1.7B")
     ids = tok.encode(open("CLAUDE.md").read())[:500]
-    model, _ = build_model("models/Qwen3-1.7B", "cuda", torch.bfloat16, engine=EngineConfig(norm_backend="torch"))
+    model, _ = build_model("models/Qwen3-1.7B", "cuda", torch.bfloat16, engine=EngineConfig(norm_backend="torch", qk_norm_rope_backend="torch", act_backend="torch"))
     cache = KVCache(model.cfg, 1024, "cuda", torch.bfloat16)
     model.model.rotary_emb.precompute(1024, torch.bfloat16)
 
@@ -139,5 +152,137 @@ def test_triton_add_rmsnorm_real_activations(monkeypatch):
     # Layer 0's input norm has nothing to add (first_forward); every other norm is an add+norm:
     # 27 input norms + 28 post-attention norms + the final norm = 2 x 28.
     assert totals["calls"] == 2 * n_layers
+    assert totals["max_steps"] <= 2.0
+    assert totals["triton_wrong"] <= totals["torch_wrong"]
+
+
+# ---------------- SiLU x mul ----------------
+
+def test_triton_silu_mul_all_bf16_values():
+    """Every one of the 65536 bf16 bit patterns as the gate (NaN/inf included), times random
+    `up` values: must be bit-identical to eager torch (same expf, IEEE division, same roundings)."""
+    import torch.nn.functional as F
+
+    from qengine.kernels.silu_mul import silu_mul
+
+    gate = torch.arange(-32768, 32768, dtype=torch.int32, device="cuda").to(torch.int16).view(torch.bfloat16)
+    gate = gate.view(64, 1024)
+    up = torch.randn(64, 1024, device="cuda").to(torch.bfloat16)
+    ref = F.silu(gate) * up
+    out = silu_mul(torch.cat([gate, up], dim=1))
+    same = (out == ref) | (out.isnan() & ref.isnan())
+    assert same.all(), f"{(~same).sum().item()} of {same.numel()} differ"
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("T,I", [(1, 6144), (37, 6144), (3, 3072), (2, 1000)])
+def test_triton_silu_mul_matches_torch(T, I, dtype):
+    import torch.nn.functional as F
+
+    from qengine.kernels.silu_mul import silu_mul
+
+    gu = (torch.randn(T, 2 * I, device="cuda") * 4).to(dtype)
+    gate, up = gu.chunk(2, dim=-1)
+    ref = F.silu(gate) * up
+    assert torch.equal(silu_mul(gu), ref)
+
+
+# ---------------- QK-Norm + RoPE ----------------
+
+def _torch_qk_norm_rope(qkv, qw, kw, cos, sin, hq, hkv, eps):
+    """The eager path of Qwen3Attention (fused weights): split, q_norm/k_norm, apply_rope."""
+    from qengine.model.layers import apply_rope
+
+    T, D = qkv.shape[0], qw.shape[0]
+    q, k, v = qkv.split([hq * D, hkv * D, hkv * D], dim=-1)
+    qn, kn = RMSNorm(D, eps).to(qkv), RMSNorm(D, eps).to(qkv)
+    qn.weight.data.copy_(qw)
+    kn.weight.data.copy_(kw)
+    q = apply_rope(qn(q.reshape(T, hq, D)), cos, sin)
+    k = apply_rope(kn(k.reshape(T, hkv, D)), cos, sin)
+    return q, k, v.clone()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("T,start", [(1, 0), (1, 4000), (9, 100), (512, 0)])
+def test_triton_qk_norm_rope_matches_torch(T, start, dtype):
+    from qengine.kernels.qk_norm_rope import qk_norm_rope_
+    from qengine.model.layers import RotaryEmbedding
+
+    hq, hkv, D = 16, 8, 128
+    g = torch.Generator(device="cuda").manual_seed(1)
+    qkv = (torch.randn(T, (hq + 2 * hkv) * D, device="cuda", generator=g) * 3).to(dtype)
+    qw = (torch.rand(D, device="cuda", generator=g) * 2).to(dtype)
+    kw = (torch.rand(D, device="cuda", generator=g) * 2).to(dtype)
+    rope = RotaryEmbedding(D, 1_000_000.0).to("cuda")
+    rope.precompute(start + T, dtype)
+    cos, sin = rope.table_slice(start, T)
+    ref_q, ref_k, ref_v = _torch_qk_norm_rope(qkv, qw, kw, cos, sin, hq, hkv, EPS)
+    qk_norm_rope_(qkv, qw, kw, cos, sin, hq, hkv, EPS)
+    q, k, v = qkv.split([hq * D, hkv * D, hkv * D], dim=-1)
+    assert torch.equal(v, ref_v)  # V must not be touched
+    for ours, ref in ((q.reshape(T, hq, D), ref_q), (k.reshape(T, hkv, D), ref_k)):
+        if dtype == torch.bfloat16:
+            steps = _rope_pair_steps(ours, ref).max().item()
+            assert steps <= 2.0, f"max {steps:.2f} bf16 steps (pair scale)"
+        else:
+            torch.testing.assert_close(ours, ref, atol=1e-5, rtol=1e-5)
+        print(f"T={T} start={start} {dtype}: {(ours == ref).float().mean():.2%} bit-identical")
+
+
+def test_triton_qk_norm_rope_real_activations(monkeypatch):
+    """Every attention layer of a 1.7B prefill: fused kernel vs eager torch vs an fp64-ideal
+    result (exact per-head variance, then HF's bf16 roundings for weight and RoPE)."""
+    from qengine.cache.kv_cache import KVCache
+    from qengine.config import EngineConfig
+    from qengine.kernels.qk_norm_rope import qk_norm_rope_
+    from qengine.model.layers import apply_rope
+    from qengine.model.qwen3 import Qwen3Attention, build_model
+    from qengine.tokenizer import Qwen3Tokenizer
+
+    tok = Qwen3Tokenizer("models/Qwen3-1.7B")
+    ids = tok.encode(open("CLAUDE.md").read())[:500]
+    model, _ = build_model("models/Qwen3-1.7B", "cuda", torch.bfloat16,
+                           engine=EngineConfig(norm_backend="torch", qk_norm_rope_backend="torch",
+                                               act_backend="torch"))
+    cache = KVCache(model.cfg, 1024, "cuda", torch.bfloat16)
+    model.model.rotary_emb.precompute(1024, torch.bfloat16)
+    totals = {"n": 0, "torch_wrong": 0, "triton_wrong": 0, "max_steps": 0.0, "calls": 0}
+
+    def ideal(x, w, eps, cos, sin):
+        xd = x.double()
+        normed = (xd * torch.rsqrt(xd.pow(2).mean(-1, keepdim=True) + eps)).to(x.dtype)
+        return apply_rope((w.float() * normed.float()).to(x.dtype), cos, sin)
+
+    eager_qkv = Qwen3Attention.qkv_proj_norm_rope
+
+    def spy(self, x, cos, sin):
+        q, k, v = eager_qkv(self, x, cos, sin)  # what the model uses (eager torch)
+        qkv = self.qkv_proj(x)
+        T = x.shape[0]
+        raw_q, raw_k, _ = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        ideal_q = ideal(raw_q.reshape(T, -1, self.head_dim), self.q_norm.weight, self.q_norm.eps, cos, sin)
+        ideal_k = ideal(raw_k.reshape(T, -1, self.head_dim), self.k_norm.weight, self.k_norm.eps, cos, sin)
+        qk_norm_rope_(qkv, self.q_norm.weight, self.k_norm.weight, cos, sin,
+                      self.num_heads, self.num_kv_heads, self.q_norm.eps)
+        fq, fk, _ = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        for ours, ref, best in ((fq.reshape(q.shape), q, ideal_q), (fk.reshape(k.shape), k, ideal_k)):
+            totals["n"] += ref.numel()
+            totals["torch_wrong"] += (ref != best).sum().item()
+            totals["triton_wrong"] += (ours != best).sum().item()
+            steps = _rope_pair_steps(ours, ref).max().item()
+            totals["max_steps"] = max(totals["max_steps"], steps)
+        totals["calls"] += 1
+        return q, k, v
+
+    monkeypatch.setattr(Qwen3Attention, "qkv_proj_norm_rope", spy)
+    model(torch.tensor(ids, device="cuda"), kv_cache=cache, start_pos=0, last_only=True)
+    n_layers = model.cfg.num_hidden_layers
+    print(f"\n{totals['calls']} layers, {totals['n']:,} q/k elements: differ from fp64 ideal: "
+          f"torch {totals['torch_wrong']}, triton {totals['triton_wrong']}; "
+          f"max triton-vs-torch {totals['max_steps']:.2f} bf16 steps (pair scale)")
+    del model, cache
+    torch.cuda.empty_cache()
+    assert totals["calls"] == n_layers
     assert totals["max_steps"] <= 2.0
     assert totals["triton_wrong"] <= totals["torch_wrong"]

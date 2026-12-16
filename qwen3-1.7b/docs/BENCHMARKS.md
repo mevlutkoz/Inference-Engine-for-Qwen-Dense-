@@ -96,6 +96,7 @@ Target: >= 96.6 tok/s (90%).
 | 3. Fused qkv_proj + gate_up_proj (single run) | 16.70 ms | 14.46 ms | 69.2 | 64.5% | 14.11 ms (70.9 tok/s, 68.1%) | 3.68 / 3.80 GiB |
 | 4. FlashInfer attention (prefill + decode) | 12.56 ms | 11.75 ms | 85.1 | 79.4% | 12.02 ms (83.2 tok/s, 80.0%) | 3.68 / 3.73 GiB |
 | 5a. Triton fused residual-add + RMSNorm | 11.99 ms | 11.23 ms | 89.0 | 83.0% | 11.79 ms (84.8 tok/s, 81.6%) | 3.68 / 3.73 GiB |
+| 5b. Triton QK-Norm + RoPE and SiLU x mul | 10.77 ms | 10.06 ms | **99.4** | **92.6%** | 10.38 ms (96.4 tok/s, 92.7%) | 3.68 / 3.71 GiB |
 
 **Run-to-run noise.** Separate runs of the same code differ by up to ~0.3 ms TPOT (GPU clock and
 temperature). Sub-step 3's single run looked *slower* than sub-step 2 (14.46 vs 14.15 ms); an
@@ -141,3 +142,15 @@ of ~8 torch ops with their allocations), not attention math: at ctx ~87 the KV r
 The standard long-prompt run (11.79 ms) was taken later than the A/B pairs; the ~0.4 ms gap is
 run-to-run drift (see the noise note above), which is why contributions come from A/B pairs.
 Note: an earlier A/B attempt on 2026-12-16 ran on battery (14-15 ms TPOT); discarded.
+
+**Sub-step 5b A/B** (`--set qk_norm_rope_backend=torch act_backend=torch` vs default, 2 rounds, AC):
+
+| | Triton QK-Norm+RoPE + SiLU x mul | torch for both | Gain |
+|---|---|---|---|
+| TTFT / TPOT (23-token prompt) | 10.80 / 10.06, 10.87 / 10.08 ms | 11.98 / 11.20, 11.94 / 11.21 ms | TPOT -1.14 ms (-10%), TTFT -1.1 ms |
+
+Per layer ~28 eager kernels for QK-Norm+RoPE become 1, and 2 for SiLU x mul become 1: ~780 fewer
+launches per decode step. The phase 2 target (>= 96.6 tok/s, 90%) is reached with eager launches;
+sub-step 6 (CUDA graphs) attacks the remaining launch overhead.
+Accuracy (972-token prompt, mean max-top-50 |bf16 - fp32| per position): phase 1 reference
+0.265, engine 0.187.

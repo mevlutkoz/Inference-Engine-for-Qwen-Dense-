@@ -31,7 +31,7 @@ import triton.language as tl
 def _add_rmsnorm_kernel(
     x_ptr, res_ptr, w_ptr, out_ptr,
     stride_x, stride_res, stride_out,
-    n_cols, eps,
+    n_cols, eps, inv_n,
     HAS_RESIDUAL: tl.constexpr,  # compile-time flag: Triton builds two specialized kernels
     BLOCK: tl.constexpr,         # power of two >= n_cols (2048 for Qwen3-1.7B)
 ):
@@ -52,9 +52,10 @@ def _add_rmsnorm_kernel(
         h = x
 
     hf = h.to(tl.float32)
-    # Masked-out columns were loaded as 0, so they add nothing to the sum; divide by the real
-    # width, not by BLOCK.
-    var = tl.sum(hf * hf, axis=0) / n_cols
+    # Masked-out columns were loaded as 0, so they add nothing to the sum; scale by the real
+    # width, not by BLOCK. torch's mean() multiplies by a fp32 1/N (a Triton `/` would be an
+    # approximate division).
+    var = tl.sum(hf * hf, axis=0) * inv_n
     normed = (hf * tl.rsqrt(var + eps)).to(x.dtype)  # cast first ...
     w = tl.load(w_ptr + cols, mask=mask, other=0.0)
     y = (w.to(tl.float32) * normed.to(tl.float32)).to(x.dtype)  # ... then the weight (HF order)
@@ -72,8 +73,9 @@ def _launch(x, residual, weight, eps, out):
     _add_rmsnorm_kernel[(n_rows,)](
         x, residual if residual is not None else x, weight, out,
         x.stride(0), residual.stride(0) if residual is not None else 0, out.stride(0),
-        n_cols, eps,
+        n_cols, eps, 1.0 / n_cols,
         HAS_RESIDUAL=residual is not None, BLOCK=block, num_warps=num_warps,
+        enable_fp_fusion=False,  # no FMA: torch squares and sums in separate, rounded steps
     )
 
 

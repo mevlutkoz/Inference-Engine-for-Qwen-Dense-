@@ -18,7 +18,10 @@ from qengine.cache.kv_cache import KVCache
 from qengine.config import EngineConfig, Qwen3Config
 from qengine.engine.generate import generate
 from qengine.engine.naive_generate import greedy_generate
-from qengine.model.compare import first_divergence, hf_fp32_last_logits, near_tie_verdict, strict_fp32
+from qengine.model.compare import (
+    first_divergence, hf_fp32_last_logits, hf_fp32_topk_all_positions, near_tie_verdict, per_position_error,
+    strict_fp32,
+)
 from qengine.model.qwen3 import build_model, causal_attention
 from qengine.tokenizer import Qwen3Tokenizer
 
@@ -147,3 +150,34 @@ def test_bf16_greedy_matches_reference(bf16_runs, prompt):
     v = near_tie_verdict(first, a.tokens[first], b.tokens[first], a.step_logits[first], b.step_logits[first], fp32[prompt], rule="engine")
     print(f"{prompt}: {v}")
     assert v.ok
+
+
+def test_bf16_engine_not_noisier_than_reference(tok):
+    """Average accuracy over every position of the ~1000-token prompt (teacher forced, one
+    prefill): the engine's bf16 error vs HF fp32 must not exceed the phase 1 reference's.
+
+    This is the "engine" rule's accuracy half (phase 2 change log, sub-step 5b). A comparison at
+    a single position is a coin flip when both sides are equally accurate; over ~1000 positions
+    it is not. Measured: reference 0.265, engine 0.187 (FlashInfer skips one bf16 rounding of
+    the attention probabilities); an eps x100 bug in the fused norm gives 0.292 and fails.
+    """
+    ids = _prompts(tok)["long_doc"]
+    top_idx, top_val = hf_fp32_topk_all_positions(M17, ids)  # alone on the GPU (6.4 GiB)
+    x = torch.tensor(ids, device="cuda")
+
+    model, _ = build_model(M17, "cuda", torch.bfloat16)
+    ref_err = per_position_error(model(x), top_idx, top_val)
+    del model
+    _free()
+
+    model, _ = build_model(M17, "cuda", torch.bfloat16, engine=EngineConfig())
+    cache = KVCache(model.cfg, 2048, "cuda", torch.bfloat16)
+    model.model.rotary_emb.precompute(2048, torch.bfloat16)
+    eng_err = per_position_error(model(x, kv_cache=cache, start_pos=0), top_idx, top_val)
+    del model, cache
+    _free()
+
+    print(f"\n{len(ids)} positions, mean |bf16 - fp32| over the fp32 top-50: reference "
+          f"{ref_err.mean():.4f}, engine {eng_err.mean():.4f} ({eng_err.mean() / ref_err.mean():.3f}x); "
+          f"max: reference {ref_err.max():.4f}, engine {eng_err.max():.4f}")
+    assert eng_err.mean() <= ref_err.mean()

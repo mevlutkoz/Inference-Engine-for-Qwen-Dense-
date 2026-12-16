@@ -112,9 +112,16 @@ class EngineConfig:
     # residual add + RMSNorm: "triton" (our fused kernel, qengine/kernels/add_rmsnorm.py) or
     # "torch" (eager ops, ~9 kernels per norm).
     norm_backend: str = "triton"
+    # QK-Norm + RoPE: "triton" (one in-place kernel on the qkv GEMM output) or "torch".
+    # SiLU x mul: "triton" (one kernel on the gate_up output) or "torch".
+    # Both Triton kernels read the FUSED projection outputs; with fuse_weights=False the model
+    # falls back to torch for them.
+    qk_norm_rope_backend: str = "triton"
+    act_backend: str = "triton"
 
     def __post_init__(self):
         if self.attention_backend not in ("flashinfer", "torch"):
             raise ValueError(f"unknown attention_backend {self.attention_backend!r}")
-        if self.norm_backend not in ("triton", "torch"):
-            raise ValueError(f"unknown norm_backend {self.norm_backend!r}")
+        for name in ("norm_backend", "qk_norm_rope_backend", "act_backend"):
+            if getattr(self, name) not in ("triton", "torch"):
+                raise ValueError(f"unknown {name} {getattr(self, name)!r}")
