@@ -346,3 +346,19 @@ runner), median of 5 after 2 warmups (scratch measurement, AC power):
 Scheduler host time (`schedule()` + `update()`) for one decode step of 64 requests: **52 us**,
 0.4% of the step. Preemption stress test (8 requests, 80-block pool): 66 steps, 3 preemptions,
 all preempted requests recomputed to identical outputs.
+
+### Sub-step 4: prefix caching
+
+`benchmarks/prefix_cache_bench.py`: the same ~1000-token document + a new question each time
+(1030-token prompts), one request at a time, TTFT median of 7 after 3 warmups, AC power.
+
+| prefix caching | TTFT | prompt tokens from the cache |
+|---|---|---|
+| off | 88.62 ms | 0 of 1030 |
+| on | **12.39 ms** | 1006 of 1030 |
+
+**7.2x lower TTFT** (phase 3 target: >= 3x). The remaining 12.4 ms is a 24-token prefill, which
+costs about one weight read like a decode step. Engine test: 4 requests sharing a 953-token
+prefix, requests 2-4 hit exactly 59 blocks each (2832 of 3882 looked-up tokens). Random scheduler
+workloads (half of the prompts sharing a prefix): hit rate 24-33%, and preemptions drop from
+44-72 to 21-27 per run because a preempted request finds its own blocks again.

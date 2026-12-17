@@ -44,7 +44,7 @@ class SchedulerOutput:
 
 class Scheduler:
     def __init__(self, pool: BlockPool, max_batched_tokens: int = 2048, max_num_seqs: int = 64,
-                 max_model_len: int = 40960):
+                 max_model_len: int = 40960, enable_prefix_caching: bool = True):
         self.pool = pool
         self.max_batched_tokens = max_batched_tokens
         self.max_num_seqs = max_num_seqs
@@ -52,6 +52,9 @@ class Scheduler:
         self.waiting: deque[Request] = deque()
         self.running: list[Request] = []  # admission order = priority (oldest first)
         self.num_preemptions = 0
+        self.enable_prefix_caching = enable_prefix_caching
+        self.prefix_query_tokens = 0  # tokens of admitted requests looked up in the cache
+        self.prefix_hit_tokens = 0    # ... of which found there (not recomputed)
 
     def add(self, req: Request) -> None:
         # A request that cannot fit even with the whole pool to itself would wait forever.
@@ -69,6 +72,7 @@ class Scheduler:
     def _preempt(self, req: Request) -> None:
         req.seq.free(self.pool)
         req.num_computed = 0  # its K/V is gone: prompt + generated tokens are recomputed later
+        req.num_registered = 0  # (its full blocks stay cached in the pool until evicted)
         req.status = RequestStatus.WAITING
         req.num_preemptions += 1
         self.num_preemptions += 1
@@ -97,10 +101,28 @@ class Scheduler:
             return out  # memory is short: admitting new work now would only preempt again
         while self.waiting and budget > 0 and len(self.running) < self.max_num_seqs:
             req = self.waiting[0]
-            n = min(req.num_pending, budget)
-            if req.seq.blocks_needed(req.num_computed + n) > self.pool.num_free:
+            bs = req.seq.block_size
+            hits = []
+            if self.enable_prefix_caching:
+                hits = self.pool.lookup(req.ensure_hashes(req.num_tokens // bs))
+                # Never take the WHOLE sequence from the cache: the last token must be computed,
+                # its logits choose the next token.
+                while hits and len(hits) * bs >= req.num_tokens:
+                    hits.pop()
+            start = len(hits) * bs
+            n = min(req.num_tokens - start, budget)
+            new_blocks = -(-(start + n) // bs) - len(hits)
+            # Free cache hits (ref 0) sit in the free queue: taking them shrinks what is free.
+            if new_blocks > self.pool.num_free - sum(1 for b in hits if b.ref_cnt == 0):
                 break  # FCFS: do not let younger requests overtake the head of the queue
             self.waiting.popleft()
+            self.pool.touch(hits)
+            req.seq.blocks = list(hits)
+            req.num_computed = start          # the hit blocks' K/V is already there
+            req.num_registered = len(hits)    # ... and they are registered already
+            if self.enable_prefix_caching:
+                self.prefix_query_tokens += req.num_tokens
+                self.prefix_hit_tokens += start
             req.seq.grow(self.pool, req.num_computed + n)
             req.status = RequestStatus.RUNNING
             self.running.append(req)
@@ -115,6 +137,14 @@ class Scheduler:
         finished = []
         for (req, n), tok in zip(out.scheduled, sampled):
             req.num_computed += n
+            if self.enable_prefix_caching:
+                # Blocks that are now completely filled become findable by later requests.
+                full = req.num_computed // req.seq.block_size
+                if full > req.num_registered:
+                    req.ensure_hashes(full)
+                    for i in range(req.num_registered, full):
+                        self.pool.cache_block(req.seq.blocks[i], req.block_hashes[i])
+                    req.num_registered = full
             if req.num_computed < req.num_tokens:
                 continue  # a chunk in the middle of the (re)prefill: nothing sampled
             req.token_ids.append(tok)

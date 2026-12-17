@@ -106,3 +106,8 @@ Every term is added the first time it is used. Turkish explanations are for the 
 | Preemption (recompute) | Taking a running request's blocks away when memory runs out; its K/V is recomputed with a prefill when it is resumed. | Bellek yetmeyince isteği durdurup KV'sini sonra yeniden hesaplamak. | 3 |
 | FCFS | First come, first served: waiting requests are admitted in arrival order, and a later request may not overtake the head of the queue. | Önce gelen önce alınır. | 3 |
 | Scheduler | The component that decides, every step, which requests run and how many new tokens each gets. | Her adımda hangi isteğin kaç token işleyeceğine karar veren parça. | 3 |
+| Prefix caching | Reusing the K/V blocks of a prompt prefix that an earlier request already computed, instead of recomputing them. | Daha önce hesaplanmış ortak prompt başlangıcının KV'sini yeniden kullanmak. | 3 |
+| Chained block hash | A block's cache key = hash(previous block's key, this block's tokens), so the key covers the whole prefix the block's K/V depends on. | Önceki bloğun hash'ini de içeren blok anahtarı. | 3 |
+| Cache hit / hit rate | A lookup that finds the block already cached; hit rate = cached tokens / looked-up tokens. | Cache'te bulunma ve oranı. | 3 |
+| Eviction | Dropping a cached block's contents so the block can be reused for new data. | Cache'teki bloğu yeni veri için boşaltmak. | 3 |
+| Radix tree | A prefix tree whose edges hold token runs; SGLang's alternative way to find shared prefixes token by token. | Token dizileri üzerinde prefix ağacı (SGLang). | 3 |

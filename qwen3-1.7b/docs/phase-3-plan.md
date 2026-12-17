@@ -231,3 +231,11 @@ forever). Tests: scheduler unit tests incl. a random-workload invariant test (5 
 preemptions each), engine tests with staggered arrivals (budget 256) and a preemption stress test
 (all 8 identical or same_engine near-tie); mutant "num_computed not reset on preemption" caught
 by both levels.
+
+**2026-12-17, sub-step 4: prefix caching done as planned** (chained sha256 block hashes, LRU via
+the free queue, hits looked up at admission, full blocks registered as they fill, the last token
+always recomputed). Sub-step 3's scheduler policy tests now set enable_prefix_caching=False:
+their requests share token ids, so with caching they would test cache hits instead of the
+policy (the policy is unchanged). The random invariant test was strengthened rather than kept:
+"blocks held == blocks taken" assumed no sharing; it now checks that every block's ref_cnt
+equals the number of running requests holding it, and runs with caching on and off.

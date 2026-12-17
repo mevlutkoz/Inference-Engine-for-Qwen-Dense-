@@ -116,3 +116,57 @@ def test_preemption_happened_and_no_block_leaked(runs):
     print(f"\nstress: {st['steps']} steps, {st['preemptions']} preemptions")
     assert st["preemptions"] > 0
     assert st["free"] and runs["stag_free"]
+
+
+# ---------------------------------------------------------------- prefix caching (sub-step 4)
+
+QUESTIONS = ["Summarize the text above in three sentences.", "What hardware does the text mention?",
+             "List the phases named in the text.", "Which model is used for development and tests?"]
+
+
+@pytest.fixture(scope="module")
+def prefix_runs():
+    """4 requests sharing a ~950-token document, different questions; the first fills the cache,
+    the next three hit ~59 of its blocks. Reference: each request alone with caching off."""
+    tok = Qwen3Tokenizer(M17)
+    doc = tok.decode(tok.encode(open("CLAUDE.md").read())[:950])
+    prompts = [tok.encode_chat([{"role": "user", "content": doc + "\n\n" + q}], enable_thinking=False)
+               for q in QUESTIONS]
+    model, _ = build_model(M17, "cuda", torch.bfloat16, engine=EngineConfig())
+    eng = LLMEngine(model, tok.eos_token_ids, num_blocks=400, enable_prefix_caching=False)
+    alone = [eng.generate([p], _params())[0] for p in prompts]
+    del eng
+    eng = LLMEngine(model, tok.eos_token_ids, num_blocks=400)
+    first = eng.generate([prompts[0]], _params())[0]           # fills the cache
+    rest = eng.generate(prompts[1:], _params())                # all three hit it, in one batch
+    sched = eng.scheduler
+    stats = {"query": sched.prefix_query_tokens, "hit": sched.prefix_hit_tokens,
+             "free": eng.cache.pool.num_free == eng.cache.pool.num_blocks}
+    del eng, model
+    gc.collect()
+    torch.cuda.empty_cache()
+    cached = [first] + rest
+    need = [(i, prompts[i] + alone[i].output_ids[:f]) for i in range(4)
+            if (f := first_divergence(cached[i].output_ids, alone[i].output_ids)) is not None]
+    fp32 = dict(zip([i for i, _ in need], hf_fp32_last_logits(M17, [p for _, p in need]))) if need else {}
+    return {"prompts": prompts, "alone": alone, "cached": cached, "fp32": fp32, "stats": stats}
+
+
+@pytest.mark.parametrize("i", range(4))
+def test_prefix_cache_hits_give_same_output(prefix_runs, i):
+    r = prefix_runs
+    _check(r["cached"][i], r["alone"][i], r["fp32"].get(i), f"prefix-cached request {i}")
+
+
+def test_prefix_cache_hit_counts(prefix_runs):
+    """Exact: the shared part is the chat-template head + the document; requests 1-3 each hit
+    every FULL block that lies entirely inside the part they share with request 0."""
+    p = prefix_runs["prompts"]
+    shared = next(i for i, (a, b) in enumerate(zip(p[0], p[1])) if a != b)
+    assert all(next(i for i, (a, b) in enumerate(zip(p[0], q)) if a != b) == shared for q in p[2:])
+    expected_hit = 3 * (shared // 16) * 16
+    st = prefix_runs["stats"]
+    print(f"\nshared prefix {shared} tokens; hit {st['hit']} of {st['query']} looked-up tokens")
+    assert st["hit"] == expected_hit
+    assert st["query"] == sum(len(x) for x in p)
+    assert st["free"]

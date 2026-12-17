@@ -21,6 +21,7 @@ from dataclasses import dataclass
 
 import torch
 
+from qengine.cache.block_pool import hash_block
 from qengine.cache.paged_kv_cache import SequenceBlocks
 
 
@@ -57,6 +58,19 @@ class Request:
         self.finish_reason: str | None = None  # "eos" | "length" | "max_model_len"
         self.num_preemptions = 0
         self.step_logits: list[torch.Tensor] = []
+        # Prefix caching: chained hashes of the FULL blocks of token_ids (computed lazily, at
+        # most one new hash per 16 tokens), and how many of seq.blocks are registered as cached.
+        self.block_hashes: list[bytes] = []
+        self.num_registered = 0
+
+    def ensure_hashes(self, num_blocks: int) -> list[bytes]:
+        """Hashes of the first num_blocks full blocks (num_blocks <= num_tokens // block_size)."""
+        bs = self.seq.block_size
+        while len(self.block_hashes) < num_blocks:
+            i = len(self.block_hashes)
+            parent = self.block_hashes[-1] if i else None
+            self.block_hashes.append(hash_block(parent, self.token_ids[i * bs:(i + 1) * bs]))
+        return self.block_hashes[:num_blocks]
 
     @property
     def output_ids(self) -> list[int]:

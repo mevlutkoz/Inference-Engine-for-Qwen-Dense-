@@ -23,13 +23,14 @@ from qengine.engine.scheduler import Scheduler
 class LLMEngine:
     def __init__(self, model, eos_token_ids=frozenset(), num_blocks: int | None = None,
                  max_batched_tokens: int = 2048, max_num_seqs: int = 64, max_model_len: int | None = None,
-                 gpu_memory_utilization: float = 0.90):
+                 gpu_memory_utilization: float = 0.90, enable_prefix_caching: bool = True):
         dtype = model.model.embed_tokens.weight.dtype
         if num_blocks is None:  # measured: whatever memory the weights and activations leave
             num_blocks = profile_num_blocks(model, max_batched_tokens, gpu_memory_utilization)["num_blocks"]
         self.cache = PagedKVCache(model.cfg, num_blocks, next(model.parameters()).device, dtype)
         self.runner = ModelRunner(model, self.cache, max_batched_tokens, max_model_len)
-        self.scheduler = Scheduler(self.cache.pool, max_batched_tokens, max_num_seqs, self.runner.max_model_len)
+        self.scheduler = Scheduler(self.cache.pool, max_batched_tokens, max_num_seqs, self.runner.max_model_len,
+                                   enable_prefix_caching)
         self.eos_token_ids = frozenset(eos_token_ids)
         self.num_steps = 0
 
