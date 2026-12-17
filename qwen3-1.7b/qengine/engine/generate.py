@@ -11,6 +11,7 @@ weight and the whole cache are read). Splitting them is the first thing every en
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 
 import torch
 
@@ -28,8 +29,11 @@ def generate(
     eos_token_ids: frozenset[int] | set[int],
     ignore_eos: bool = False,
     keep_logits: bool = False,
+    on_token: Callable[[int], None] | None = None,
 ) -> GenerationResult:
-    """step_seconds[0] is prefill + first token (TTFT); the rest are decode steps (TPOT)."""
+    """step_seconds[0] is prefill + first token (TTFT); the rest are decode steps (TPOT).
+    on_token(token_id) is called after each step's time is recorded (for streaming output), so
+    it is not part of the measured step time."""
     device = kv_cache.k.device
     rope = model.model.rotary_emb
     if rope.cos_table is None or rope.cos_table.shape[0] < kv_cache.max_len:
@@ -60,6 +64,8 @@ def generate(
                 res.step_logits.append(graph.logits[0].float().cpu())
             pos += 1
             res.tokens.append(next_id)
+            if on_token is not None:
+                on_token(next_id)
             if next_id in eos_token_ids and not ignore_eos:
                 res.stopped_on_eos = True
                 break
@@ -75,6 +81,8 @@ def generate(
             res.step_logits.append(logits.float().cpu())
         pos += ids.shape[0]
         res.tokens.append(next_id)
+        if on_token is not None:
+            on_token(next_id)
         if next_id in eos_token_ids and not ignore_eos:
             res.stopped_on_eos = True
             break

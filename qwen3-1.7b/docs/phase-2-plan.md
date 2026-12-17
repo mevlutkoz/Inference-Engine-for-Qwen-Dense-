@@ -137,7 +137,7 @@ measured against fp32, FlashInfer's error is <= 9.0e-3 on every shape while our 
 The test now uses the fp32 reference as phase 0 did (tolerance unchanged) and additionally
 requires FlashInfer's error to be no larger than our bf16 path's.
 
-## 9. Progress and handoff (updated 2026-12-16, after sub-step 6)
+## 9. Progress and handoff (updated 2026-12-17: phase 2 complete)
 
 Read this section first when resuming phase 2 in a new session. Change-log entries for
 sub-steps 5a-6 were appended after this section (end of file); they belong to section 8.
@@ -152,7 +152,9 @@ sub-steps 5a-6 were appended after this section (end of file); they belong to se
 | 5b. Triton QK-Norm+RoPE, SiLU x mul | done | fd7214d | 99.4 tok/s (92.6%) |
 | 5c. Comparison vs torch.compile / FlashInfer fused ops | done | 36c1288 | defaults stay Triton |
 | 6. CUDA graph decode (+ K/V write fused into QK kernel) | done | c8f5576 | **100.6 tok/s (93.8%)**, TPOT 9.94 ms |
-| 7. Profiling table, docs/phase-2.md, demo, questions | **next** | | |
+| 7. Profiling table, docs/phase-2.md, demo, questions | done | (this commit) | 97% of a step = GEMVs at 97.1% of roofline |
+
+**Phase 2 is complete.** Summary: `docs/phase-2.md`. Next: phase 3, only when the user says so.
 
 Target >= 96.6 tok/s (90%): **reached** (sub-step 5b) and kept. Long prompt (972 tok): 97.9 tok/s
 (94.1%). Peak VRAM 3.81 / 3.84 GiB. Full suite: 197 passed.
