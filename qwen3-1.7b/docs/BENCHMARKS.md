@@ -226,3 +226,62 @@ at ~361 GB/s = 97.5% of the measured 370 GB/s roofline). The graph cuts CPU work
 decode (4.7 µs at ctx 100 vs 3.8 µs single_decode; split-KV merge kernel at long context).
 The first graph version wrote K/V with index_copy_ (2 kernels x 28 layers, ~2.4 µs each) and
 was no faster than eager; fusing the cache write into the QK kernel removed them.
+
+### Phase 2 result (2026-12-17): where one decode step's time goes
+
+**Per-kernel breakdown of one graph decode step** (`scripts/profile_decode.py record` then
+`kernels`; Nsight Systems with `--cuda-graph-trace=node`, 23-token prompt, decode steps 31-130,
+median over 100 steps of the per-step sum per op; AC power). "Bytes read" = the weights the op
+must stream from VRAM (computed from `config.json`); the roofline is the measured 370.2 GB/s.
+Node-level graph tracing adds a little time to every kernel, so these times are slightly
+pessimistic (GPU busy 9.89 ms here vs 9.94 ms TPOT for the whole step without the profiler).
+
+| op | kernels/step | time/step (µs) | share | bytes read/step | GB/s | % roofline |
+|---|---|---|---|---|---|---|
+| gate_up_proj | 28 | 3845.8 | 38.9% | 1409.3 MB | 366 | 99.0% |
+| down_proj | 28 | 2055.0 | 20.8% | 704.6 MB | 343 | 92.6% |
+| lm_head | 1 | 1677.5 | 17.0% | 622.3 MB | 371 | 100.2% |
+| qkv_proj | 28 | 1315.9 | 13.3% | 469.8 MB | 357 | 96.4% |
+| o_proj | 28 | 678.4 | 6.9% | 234.9 MB | 346 | 93.5% |
+| attention (FlashInfer paged decode) | 28 | 162.7 | 1.6% | | | |
+| add_rmsnorm (ours, Triton) | 57 | 59.5 | 0.6% | | | |
+| merge (FlashInfer split-KV merge) | 28 | 39.0 | 0.4% | | | |
+| silu_mul (ours, Triton) | 28 | 26.2 | 0.3% | | | |
+| qk_norm_rope + K/V write (ours, Triton) | 28 | 25.9 | 0.3% | | | |
+| rope cos/sin gather | 3 | 5.6 | 0.1% | | | |
+| argmax | 1 | 5.3 | 0.1% | | | |
+| pos += 1 | 1 | 0.9 | 0.0% | | | |
+| **all GEMVs** | 113 | 9572.6 | 96.7% | 3.441 GB | 359 | 97.1% |
+| **total GPU busy** | 287 | 9894.7 | 100% | | | |
+
+(lm_head at 100.2%: the roofline is a copy benchmark, a pure-read GEMV can match it; within noise.)
+
+Reading the table:
+- **97% of the step is reading weights.** Streaming 3.441 GB at 370.2 GB/s takes 9.30 ms at
+  the very least; our GEMVs need 9.57 ms (97.1%). The ceiling of 107.3 tok/s = 9.32 ms/token.
+- **Gap to the ceiling: 9.94 - 9.32 = 0.62 ms per token**, roughly: GEMVs below roofline
+  ~0.27 ms (mostly down_proj and o_proj at 92-94%: their 2048 output rows give fewer, longer
+  rows to cuBLAS's GEMV), the 170 small kernels 0.32 ms (attention alone 0.16 ms), and
+  ~0.05-0.1 ms of GPU idle at step boundaries (host sync for the EOS check).
+- Before phase 2 (phase 1, no cache) one step ran ~1680 kernels; now 287, of which 113 are
+  GEMVs that cannot be removed at bf16 (only fewer bytes, phase 6, or fewer steps, phase 7,
+  help).
+
+**Contribution of every phase 2 sub-step** (23-token prompt, TPOT; "A/B" = interleaved runs in
+one session, the reliable number; "sequential" = difference between the standard runs above,
+which drift by up to ~0.3 ms):
+
+| Sub-step | What changed | TPOT gain | Source | tok/s after | % of ceiling |
+|---|---|---|---|---|---|
+| 1. KV cache | compute only the new token, keep K/V | ~16-17 -> 15.21 ms (TTFT/TPOT split) | sequential | 65.8 | 61.3% |
+| 2. Static memory | no per-step allocations, token stays on GPU, copy-free GQA | -1.06 ms | sequential | 70.7 | 65.9% |
+| 3. Weight fusion | 1 qkv GEMV instead of 3, 1 gate_up instead of 2 | -0.5 ms (-3.6%) | A/B | 69.2 (drift) | 64.5% |
+| 4. FlashInfer attention | fused decode/prefill attention kernels | -2.25 ms (-16%) | A/B | 85.1 | 79.4% |
+| 5a. Triton add + RMSNorm | ~7 kernels -> 1, twice per layer | -0.8 ms (-7%) | A/B | 89.0 | 83.0% |
+| 5b. Triton QK-Norm+RoPE, SiLU x mul | ~12 kernels -> 1, 2 -> 1 per layer | -1.14 ms (-10%) | A/B | 99.4 | 92.6% |
+| 6. CUDA graph decode (+ fused K/V write) | one graph launch per step, CPU work 4.5 -> 0.08 ms | -0.09 ms (-0.9%) | A/B | **100.6** | **93.8%** |
+
+Phase 2 target (>= 90% of the ceiling, >= 96.6 tok/s) is met: **100.6 tok/s = 93.8%** on the
+23-token prompt, **97.9 tok/s = 94.1%** on the 972-token prompt, vs HF eager 69.3 tok/s and HF
+static cache + torch.compile 91.9 tok/s (phase 0). Peak VRAM 3.81 GiB (weights 3.2 GiB + KV
+cache 448 MiB + FlashInfer workspace 128 MiB).
