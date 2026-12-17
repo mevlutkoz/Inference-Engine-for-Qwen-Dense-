@@ -85,3 +85,13 @@ Every term is added the first time it is used. Turkish explanations are for the 
 | Nsight Systems (nsys) | NVIDIA's timeline profiler: records every CUDA API call, kernel and copy with start/end times, viewable in a GUI or exportable to SQLite. | Her kernel'ın ne zaman başlayıp bittiğini gösteren NVIDIA profilleyicisi. | 2 |
 | cuBLAS | NVIDIA's linear algebra library; torch's matmul calls it. At batch size 1 it runs GEMV kernels (named gemvx in profiles). | NVIDIA'nın matris çarpım kütüphanesi; torch matmul onu çağırır. | 2 |
 | Token streaming | Showing each token to the user as soon as it is generated instead of waiting for the whole answer; partial UTF-8 characters must be held back. | Cevabı bitmesini beklemeden token token göstermek. | 2 |
+| Paged KV cache / block | KV memory split into fixed-size blocks (16 positions here) that any request can use; a request holds a list of blocks instead of one long reserved region. | KV belleğini 16 pozisyonluk bloklara bölüp istekler arasında paylaştırmak. | 3 |
+| Block table | The list of block ids one request owns, in position order; position p lives in block_table[p // 16] at offset p % 16. | Bir isteğin bloklarının sıralı listesi. | 3 |
+| Slot / slot mapping | A slot is one cache row (block_id x 16 + offset); the slot mapping says where each new token's K/V is written. | Yeni token'ın KV'sinin yazılacağı satır numarası. | 3 |
+| Block pool / free queue | The object that owns all blocks and hands them out; free blocks wait in a doubly linked queue (taken from the head, returned to the tail). | Blokları dağıtan havuz ve boş blok kuyruğu. | 3 |
+| Reference count | How many requests use a block; it returns to the free queue only when the count reaches 0 (shared prefix blocks). | Bloğu kullanan istek sayısı. | 3 |
+| Null block | Block 0, never handed out; padded dummy tokens write their K/V there. | Dolgu token'larının zararsızca yazdığı ayrılmış blok. | 3 |
+| LRU (least recently used) | Eviction order that reuses the item unused for the longest time first. | En uzun süredir kullanılmayanı önce boşaltmak. | 3 |
+| Profile run | Running the largest forward pass once at startup to measure activation memory, then giving the rest of the memory to the KV cache. | Başlangıçta belleği ölçüp kalanını KV'ye vermek. | 3 |
+| CSR (indptr / indices) | Compressed sparse row: many variable-length lists stored as one flat array plus offsets; FlashInfer's form of a batch's block tables. | Değişken uzunluklu listeleri tek dizi + başlangıç indeksleriyle tutmak. | 3 |
+| Batch invariance | A request's result does not depend on which other requests share its batch; needs kernels with a fixed reduction order. | İsteğin sonucunun batch'teki diğer isteklerden bağımsız olması. | 3 |

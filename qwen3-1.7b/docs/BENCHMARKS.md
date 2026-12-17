@@ -285,3 +285,32 @@ Phase 2 target (>= 90% of the ceiling, >= 96.6 tok/s) is met: **100.6 tok/s = 93
 23-token prompt, **97.9 tok/s = 94.1%** on the 972-token prompt, vs HF eager 69.3 tok/s and HF
 static cache + torch.compile 91.9 tok/s (phase 0). Peak VRAM 3.81 GiB (weights 3.2 GiB + KV
 cache 448 MiB + FlashInfer workspace 128 MiB).
+
+## Phase 3 (started 2026-12-17): many requests
+
+### Sub-step 1: page size and KV pool size
+
+**Page size** (`benchmarks/page_size_bench.py`, FlashInfer 0.7.7 paged wrappers, blocks from a
+shuffled pool, GPU time = median of 7 x 50 runs, plan = host time, median of 50; AC power):
+
+| case | page 1 | page 16 | page 32 | page 64 |
+|---|---|---|---|---|
+| decode bs=1, ctx 1000 | 11.1 us | 11.2 us | 11.2 us | 11.3 us |
+| decode bs=16, ctx 1000 | 197.3 us | 196.5 us | 196.5 us | 184.4 us |
+| decode bs=64, ctx 500 | 363.3 us | 362.8 us | 359.8 us | 359.2 us |
+| prefill bs=1, 512 new of 1024 | 118.2 us | 121.8 us | 120.0 us | 116.0 us |
+| prefill bs=8, 128 new of 1024 | 261.2 us | 259.4 us | **407.3 us** | **413.1 us** |
+| plan(), decode bs=64 | 54.6 us | 46.3 us | 46.3 us | 43.9 us |
+
+Decode reads the KV at 333-371 GB/s with any page size (bandwidth-bound, the roofline is 370).
+Chosen: **16** (no slowdown anywhere, small tables, at most 15 wasted positions per request).
+
+**KV pool from the profile run** (`profile_num_blocks`, 90% of 7.53 GiB):
+
+| token budget | weights | activations | non-torch | KV budget | blocks | positions |
+|---|---|---|---|---|---|---|
+| 512 | 3.21 GiB | 50 MiB | 238 MiB | 3.29 GiB | 1923 | 30,768 |
+| 2048 | 3.21 GiB | 105 MiB | 238 MiB | 3.23 GiB | 1892 | 30,272 |
+
+After allocating the 1892-block pool: 6.44 GiB allocated, 815 MiB of the device still free
+(room for CUDA graphs, sub-step 5). Phase 2's contiguous cache held 4096 positions for ONE request.

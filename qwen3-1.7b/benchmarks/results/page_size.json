@@ -1,0 +1,205 @@
+{
+ "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+ "rows": [
+  {
+   "mode": "decode",
+   "batch": 1,
+   "ctx": 1000,
+   "new_tokens": 1,
+   "page_size": 1,
+   "gpu_us": 11.054079532623291,
+   "plan_us": 46.30599869415164,
+   "kv_gbs": 370.54193322127844
+  },
+  {
+   "mode": "decode",
+   "batch": 1,
+   "ctx": 1000,
+   "new_tokens": 1,
+   "page_size": 16,
+   "gpu_us": 11.24351978302002,
+   "plan_us": 45.118998968973756,
+   "kv_gbs": 364.2987319847816
+  },
+  {
+   "mode": "decode",
+   "batch": 1,
+   "ctx": 1000,
+   "new_tokens": 1,
+   "page_size": 32,
+   "gpu_us": 11.194239854812622,
+   "plan_us": 45.118998968973756,
+   "kv_gbs": 365.9024688700993
+  },
+  {
+   "mode": "decode",
+   "batch": 1,
+   "ctx": 1000,
+   "new_tokens": 1,
+   "page_size": 64,
+   "gpu_us": 11.278079748153687,
+   "plan_us": 45.118998968973756,
+   "kv_gbs": 363.18239376437714
+  },
+  {
+   "mode": "decode",
+   "batch": 16,
+   "ctx": 1000,
+   "new_tokens": 1,
+   "page_size": 1,
+   "gpu_us": 197.2947120666504,
+   "plan_us": 51.05501622892916,
+   "kv_gbs": 332.17311966202385
+  },
+  {
+   "mode": "decode",
+   "batch": 16,
+   "ctx": 1000,
+   "new_tokens": 1,
+   "page_size": 16,
+   "gpu_us": 196.54592514038086,
+   "plan_us": 46.30599869415164,
+   "kv_gbs": 333.4386095931096
+  },
+  {
+   "mode": "decode",
+   "batch": 16,
+   "ctx": 1000,
+   "new_tokens": 1,
+   "page_size": 32,
+   "gpu_us": 196.46015167236328,
+   "plan_us": 45.118998968973756,
+   "kv_gbs": 333.58418713477545
+  },
+  {
+   "mode": "decode",
+   "batch": 16,
+   "ctx": 1000,
+   "new_tokens": 1,
+   "page_size": 64,
+   "gpu_us": 184.35455322265625,
+   "plan_us": 45.11800943873823,
+   "kv_gbs": 355.4889144552246
+  },
+  {
+   "mode": "decode",
+   "batch": 64,
+   "ctx": 500,
+   "new_tokens": 1,
+   "page_size": 1,
+   "gpu_us": 363.25504302978516,
+   "plan_us": 54.61700493469834,
+   "kv_gbs": 360.8263739624194
+  },
+  {
+   "mode": "decode",
+   "batch": 64,
+   "ctx": 500,
+   "new_tokens": 1,
+   "page_size": 16,
+   "gpu_us": 362.8249740600586,
+   "plan_us": 46.30500916391611,
+   "kv_gbs": 361.25407392244057
+  },
+  {
+   "mode": "decode",
+   "batch": 64,
+   "ctx": 500,
+   "new_tokens": 1,
+   "page_size": 32,
+   "gpu_us": 359.7657775878906,
+   "plan_us": 46.30500916391611,
+   "kv_gbs": 364.32592582539115
+  },
+  {
+   "mode": "decode",
+   "batch": 64,
+   "ctx": 500,
+   "new_tokens": 1,
+   "page_size": 64,
+   "gpu_us": 359.1904067993164,
+   "plan_us": 43.93100971356034,
+   "kv_gbs": 364.90952296849997
+  },
+  {
+   "mode": "prefill",
+   "batch": 1,
+   "ctx": 1024,
+   "new_tokens": 512,
+   "page_size": 1,
+   "gpu_us": 118.17791938781738,
+   "plan_us": 61.73999281600118,
+   "kv_gbs": 35.491435470578935
+  },
+  {
+   "mode": "prefill",
+   "batch": 1,
+   "ctx": 1024,
+   "new_tokens": 512,
+   "page_size": 16,
+   "gpu_us": 121.83744430541992,
+   "plan_us": 65.30300015583634,
+   "kv_gbs": 34.42541021695919
+  },
+  {
+   "mode": "prefill",
+   "batch": 1,
+   "ctx": 1024,
+   "new_tokens": 512,
+   "page_size": 32,
+   "gpu_us": 120.02623558044434,
+   "plan_us": 65.30300015583634,
+   "kv_gbs": 34.94489333699782
+  },
+  {
+   "mode": "prefill",
+   "batch": 1,
+   "ctx": 1024,
+   "new_tokens": 512,
+   "page_size": 64,
+   "gpu_us": 115.99552154541016,
+   "plan_us": 64.70899097621441,
+   "kv_gbs": 36.15918911453841
+  },
+  {
+   "mode": "prefill",
+   "batch": 8,
+   "ctx": 1024,
+   "new_tokens": 128,
+   "page_size": 1,
+   "gpu_us": 261.16416931152344,
+   "plan_us": 64.70899097621441,
+   "kv_gbs": 128.48022792887565
+  },
+  {
+   "mode": "prefill",
+   "batch": 8,
+   "ctx": 1024,
+   "new_tokens": 128,
+   "page_size": 16,
+   "gpu_us": 259.4406318664551,
+   "plan_us": 67.67699960619211,
+   "kv_gbs": 129.33375839630187
+  },
+  {
+   "mode": "prefill",
+   "batch": 8,
+   "ctx": 1024,
+   "new_tokens": 128,
+   "page_size": 32,
+   "gpu_us": 407.3068618774414,
+   "plan_us": 67.67699960619211,
+   "kv_gbs": 82.38120969858969
+  },
+  {
+   "mode": "prefill",
+   "batch": 8,
+   "ctx": 1024,
+   "new_tokens": 128,
+   "page_size": 64,
+   "gpu_us": 413.14430236816406,
+   "plan_us": 67.67699960619211,
+   "kv_gbs": 81.21722073296013
+  }
+ ]
+}

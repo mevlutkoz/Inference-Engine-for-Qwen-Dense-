@@ -1,6 +1,6 @@
 # Phase 3 plan: many requests (paged KV cache + scheduler)
 
-Status: **draft, waiting for the user's approval** (2026-12-17).
+Status: **approved by the user on 2026-12-17**, including the batch-invariance decision (default mode tested with the near-tie rule, opt-in `batch_invariant` mode tested bit-exact).
 
 ## 1. What will we do in this phase?
 
@@ -185,7 +185,18 @@ norm/RoPE/SiLU kernels are already per-row, so they are batch-invariant.
 
 ## 8. Change log
 
-(empty)
+**2026-12-17, sub-step 1: the engine switches to the paged cache in sub-step 2, not 1.** Sub-step 1
+builds and tests the data structures (block pool, block tables, slots, FlashInfer paged attention
+on scattered blocks, pool sizing, page-size measurement). Moving the bs=1 engine path onto the
+paged cache needs the new model-runner interface (slots + per-request block tables instead of
+start_pos), which sub-step 2 builds for any batch size; doing it twice would be wasted work. The
+"bs=1 path matches phase 2" check moves with it, unchanged.
+
+**2026-12-17, sub-step 1: page size 16 confirmed by measurement** (`benchmarks/page_size_bench.py`):
+decode attention time is within 6% across page sizes 1/16/32/64 (333-371 GB/s of KV read),
+prefill with 8 requests is 1.6x slower at 32/64 (407 vs 259 us), page size 1 needs 16x larger
+tables. KV pool: profile run gives 1892 blocks (30,272 positions) at 90% utilization with a
+2048-token budget.
 
 Sources consulted for the SOTA column (2026-12-17): vLLM prefix caching design doc
 (docs.vllm.ai/en/stable/design/prefix_caching/), vLLM batch invariance docs
