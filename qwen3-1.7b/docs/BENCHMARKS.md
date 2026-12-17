@@ -332,3 +332,17 @@ Peak VRAM 4.68 GiB. 64 requests: the step is 30% longer than for one, but produc
 49x the bs=1 throughput (phase 3 target: >= 10x). bs=1 through the eager runner: 10.21 ms vs
 10.03 ms for phase 2's eager decode (the runner's per-step host work: Python lists, two plans);
 CUDA graphs come in sub-step 5.
+
+### Sub-step 3: scheduler and engine loop
+
+Same workload as sub-step 2 at 64 requests, but through `LLMEngine.generate` (scheduler +
+runner), median of 5 after 2 warmups (scratch measurement, AC power):
+
+| path | step | throughput |
+|---|---|---|
+| runner directly (sub-step 2) | 13.30 ms | 4812 tok/s |
+| engine loop (scheduler + runner) | 13.21 ms | 4843 tok/s |
+
+Scheduler host time (`schedule()` + `update()`) for one decode step of 64 requests: **52 us**,
+0.4% of the step. Preemption stress test (8 requests, 80-block pool): 66 steps, 3 preemptions,
+all preempted requests recomputed to identical outputs.

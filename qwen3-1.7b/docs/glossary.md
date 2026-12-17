@@ -101,3 +101,8 @@ Every term is added the first time it is used. Turkish explanations are for the 
 | Chunked prefill | Processing a long prompt in pieces over several steps, each piece attending to the cached earlier pieces, so decodes of other requests are not stalled. | Uzun prompt'u parça parça işlemek. | 3 |
 | Pinned (page-locked) memory | Host memory the OS may not move, so the GPU can copy from it asynchronously with DMA. | GPU'nun asenkron kopyalayabildiği sabitlenmiş RAM. | 3 |
 | Teacher forcing | Feeding a fixed, known token sequence instead of the model's own choices, so every position can be scored against a reference. | Modelin seçimi yerine bilinen token'ları vermek. | 3 |
+| Continuous batching | Requests join and leave the running batch at every step instead of the batch being fixed until all its requests finish. | İsteklerin her adımda batch'e girip çıkabilmesi. | 3 |
+| Token budget | The maximum number of new tokens (decode + prefill chunks) one step may process; it bounds step time and activation memory. | Bir adımda işlenebilecek en fazla token sayısı. | 3 |
+| Preemption (recompute) | Taking a running request's blocks away when memory runs out; its K/V is recomputed with a prefill when it is resumed. | Bellek yetmeyince isteği durdurup KV'sini sonra yeniden hesaplamak. | 3 |
+| FCFS | First come, first served: waiting requests are admitted in arrival order, and a later request may not overtake the head of the queue. | Önce gelen önce alınır. | 3 |
+| Scheduler | The component that decides, every step, which requests run and how many new tokens each gets. | Her adımda hangi isteğin kaç token işleyeceğine karar veren parça. | 3 |

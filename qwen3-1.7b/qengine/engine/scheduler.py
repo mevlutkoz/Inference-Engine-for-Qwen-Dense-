@@ -1,0 +1,133 @@
+"""Continuous-batching scheduler with a token budget and chunked prefill (phase 3, sub-step 3).
+
+Same policy as vLLM V1. Every step:
+
+    budget = max_batched_tokens
+    1. RUNNING requests, oldest first: each gets its pending tokens (1 for a decode, the next
+       chunk for a prompt), capped by what is left of the budget. If the block pool cannot hold
+       them, PREEMPT the newest running request (free its blocks, back to the front of the
+       waiting queue, recompute later) and try again.
+    2. Only if nobody was preempted: admit WAITING requests (oldest first) while budget, blocks
+       and max_num_seqs allow. A long prompt simply gets a partial chunk now and the rest in
+       later steps (chunked prefill); decodes of running requests are never delayed by it.
+
+    budget 512, running: A, B decoding; waiting: C (900-token prompt)
+    step 1:  A 1 | B 1 | C 0..509          (C's chunk fills the budget)
+    step 2:  A 1 | B 1 | C 510..899  -> C samples its first token
+    step 3:  A 1 | B 1 | C 1
+
+Why preempt the NEWEST: it has done the least work, so recomputing it costs least, and old
+requests are guaranteed to make progress (no request can starve forever).
+Why recompute instead of swapping to CPU RAM: no PCIe traffic and no CPU block pool; the
+recompute is one prefill (fast on a GPU), and prefix caching (sub-step 4) will often find most
+of its blocks still cached.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+
+from qengine.cache.block_pool import BlockPool
+from qengine.engine.request import Request, RequestStatus
+
+
+@dataclass
+class SchedulerOutput:
+    scheduled: list[tuple[Request, int]] = field(default_factory=list)  # (request, new tokens)
+    preempted: list[Request] = field(default_factory=list)
+
+    @property
+    def num_tokens(self) -> int:
+        return sum(n for _, n in self.scheduled)
+
+
+class Scheduler:
+    def __init__(self, pool: BlockPool, max_batched_tokens: int = 2048, max_num_seqs: int = 64,
+                 max_model_len: int = 40960):
+        self.pool = pool
+        self.max_batched_tokens = max_batched_tokens
+        self.max_num_seqs = max_num_seqs
+        self.max_model_len = max_model_len
+        self.waiting: deque[Request] = deque()
+        self.running: list[Request] = []  # admission order = priority (oldest first)
+        self.num_preemptions = 0
+
+    def add(self, req: Request) -> None:
+        # A request that cannot fit even with the whole pool to itself would wait forever.
+        worst = min(req.prompt_len + req.params.max_new_tokens, self.max_model_len)
+        if req.seq.blocks_needed(worst) > self.pool.num_blocks:
+            raise ValueError(f"request needs up to {worst} positions, the KV pool holds "
+                             f"{self.pool.num_blocks * req.seq.block_size}")
+        if req.prompt_len >= self.max_model_len:
+            raise ValueError(f"prompt of {req.prompt_len} tokens, max_model_len={self.max_model_len}")
+        self.waiting.append(req)
+
+    def has_unfinished(self) -> bool:
+        return bool(self.waiting or self.running)
+
+    def _preempt(self, req: Request) -> None:
+        req.seq.free(self.pool)
+        req.num_computed = 0  # its K/V is gone: prompt + generated tokens are recomputed later
+        req.status = RequestStatus.WAITING
+        req.num_preemptions += 1
+        self.num_preemptions += 1
+        self.waiting.appendleft(req)  # first in line when memory frees up
+
+    def schedule(self) -> SchedulerOutput:
+        out = SchedulerOutput()
+        budget = self.max_batched_tokens
+        i = 0
+        while i < len(self.running) and budget > 0:
+            req = self.running[i]
+            n = min(req.num_pending, budget)
+            while req.seq.blocks_needed(req.num_computed + n) > self.pool.num_free:
+                victim = self.running.pop()  # the newest running request
+                self._preempt(victim)
+                out.preempted.append(victim)
+                if victim is req:
+                    break
+            if req.status is not RequestStatus.RUNNING:
+                break  # req preempted itself: it was the last running one, nothing after it
+            req.seq.grow(self.pool, req.num_computed + n)
+            out.scheduled.append((req, n))
+            budget -= n
+            i += 1
+        if out.preempted:
+            return out  # memory is short: admitting new work now would only preempt again
+        while self.waiting and budget > 0 and len(self.running) < self.max_num_seqs:
+            req = self.waiting[0]
+            n = min(req.num_pending, budget)
+            if req.seq.blocks_needed(req.num_computed + n) > self.pool.num_free:
+                break  # FCFS: do not let younger requests overtake the head of the queue
+            self.waiting.popleft()
+            req.seq.grow(self.pool, req.num_computed + n)
+            req.status = RequestStatus.RUNNING
+            self.running.append(req)
+            out.scheduled.append((req, n))
+            budget -= n
+        return out
+
+    def update(self, out: SchedulerOutput, sampled: list[int | None]) -> list[Request]:
+        """Advance the scheduled requests after the forward pass. sampled[i] is the token chosen
+        from scheduled request i's last new token (ignored for a mid-prompt chunk). Returns the
+        requests that finished this step (their blocks are already freed)."""
+        finished = []
+        for (req, n), tok in zip(out.scheduled, sampled):
+            req.num_computed += n
+            if req.num_computed < req.num_tokens:
+                continue  # a chunk in the middle of the (re)prefill: nothing sampled
+            req.token_ids.append(tok)
+            p = req.params
+            if tok in req.eos_token_ids and not p.ignore_eos:
+                req.finish_reason = "eos"
+            elif len(req.output_ids) >= p.max_new_tokens:
+                req.finish_reason = "length"
+            elif req.num_tokens >= self.max_model_len:
+                req.finish_reason = "max_model_len"
+            if req.finish_reason is not None:
+                req.status = RequestStatus.FINISHED
+                req.seq.free(self.pool)
+                self.running.remove(req)
+                finished.append(req)
+        return finished

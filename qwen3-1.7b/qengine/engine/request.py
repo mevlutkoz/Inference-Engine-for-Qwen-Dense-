@@ -1,0 +1,76 @@
+"""A request and its state (phase 3, sub-step 3).
+
+One number tracks the progress of a request, as in vLLM V1:
+
+    token_ids     = prompt + tokens generated so far       (what the request IS)
+    num_computed  = how many of them already have K/V in the cache   (what is DONE)
+
+    fresh prompt of 29 tokens:  num_computed 0        -> up to 29 new tokens (fewer if chunked)
+    decoding:                   num_computed len - 1  -> 1 new token (the last sampled one)
+    after preemption:           num_computed 0 again  -> prompt AND generated tokens recomputed
+
+A step samples a new token only when it reaches the end: num_computed + new == len(token_ids).
+So prefill, chunked prefill, decode and recompute after preemption are the same code path.
+"""
+
+from __future__ import annotations
+
+import enum
+import itertools
+from dataclasses import dataclass
+
+import torch
+
+from qengine.cache.paged_kv_cache import SequenceBlocks
+
+
+class RequestStatus(enum.Enum):
+    WAITING = "waiting"    # not admitted yet, or preempted (holds no blocks)
+    RUNNING = "running"    # holds blocks, scheduled every step
+    FINISHED = "finished"  # blocks returned
+
+
+@dataclass
+class SamplingParams:
+    """Greedy only in phase 3; phase 4 adds temperature, top-k/p, penalties, stop strings."""
+    max_new_tokens: int = 128
+    ignore_eos: bool = False
+    keep_logits: bool = False  # tests: keep each sampled step's logits (fp32, CPU)
+
+
+_ids = itertools.count()
+
+
+class Request:
+    def __init__(self, prompt_ids: list[int], params: SamplingParams, eos_token_ids, block_size: int,
+                 request_id: str | None = None):
+        if not prompt_ids:
+            raise ValueError("empty prompt")
+        self.request_id = request_id if request_id is not None else str(next(_ids))
+        self.prompt_len = len(prompt_ids)
+        self.token_ids = list(prompt_ids)
+        self.params = params
+        self.eos_token_ids = frozenset(eos_token_ids)
+        self.num_computed = 0
+        self.seq = SequenceBlocks(block_size)
+        self.status = RequestStatus.WAITING
+        self.finish_reason: str | None = None  # "eos" | "length" | "max_model_len"
+        self.num_preemptions = 0
+        self.step_logits: list[torch.Tensor] = []
+
+    @property
+    def output_ids(self) -> list[int]:
+        return self.token_ids[self.prompt_len:]
+
+    @property
+    def num_tokens(self) -> int:
+        return len(self.token_ids)
+
+    @property
+    def num_pending(self) -> int:
+        """Tokens without K/V yet: 1 while decoding, more while (re)prefilling."""
+        return self.num_tokens - self.num_computed
+
+    def __repr__(self) -> str:
+        return (f"Request({self.request_id}, {self.status.value}, computed {self.num_computed}/{self.num_tokens}, "
+                f"out {len(self.output_ids)})")

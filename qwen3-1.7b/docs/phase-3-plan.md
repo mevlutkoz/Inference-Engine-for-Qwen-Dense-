@@ -221,3 +221,13 @@ not above the phase 1 reference's on the same positions) next to the prefill one
 decode tokens given RoPE position +1 passed EVERY token comparison (both sides carried the bug;
 greedy output barely moved over 50 tokens) and was caught only by the decode accuracy test
 (0.2946 vs reference 0.2803).
+
+**2026-12-17, sub-step 3: scheduler done as planned.** vLLM V1 policy: running requests first
+(oldest first), preempt the newest by recompute when blocks run out, admit waiting requests
+FCFS only in steps without preemption. A request's progress is one number (num_computed) over
+prompt + generated tokens, so prefill, chunked prefill, decode and recompute are one code path.
+Requests that could not fit even alone in the pool are rejected at add() (they would wait
+forever). Tests: scheduler unit tests incl. a random-workload invariant test (5 seeds, 42-95
+preemptions each), engine tests with staggered arrivals (budget 256) and a preemption stress test
+(all 8 identical or same_engine near-tie); mutant "num_computed not reset on preemption" caught
+by both levels.
