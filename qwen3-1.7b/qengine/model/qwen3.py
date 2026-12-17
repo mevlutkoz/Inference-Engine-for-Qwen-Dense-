@@ -133,23 +133,21 @@ class Qwen3Attention(nn.Module):
 
     def qkv_proj_norm_rope(
         self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
-        kv_cache: KVCache | None = None, cache_positions: torch.Tensor | None = None,
+        k_rows: torch.Tensor | None = None, v_rows: torch.Tensor | None = None, rows: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Projections, QK-Norm and RoPE: returns q [T, Hq, D], k, v [T, Hkv, D].
-        Triton path with kv_cache + cache_positions: the kernel also writes K/V to the cache."""
+        Triton path with k_rows/v_rows ([N, Hkv, D] cache rows: the contiguous slab of phase 2
+        or the paged cache's slot view) and rows (GPU int64 [T], the row of each token): the
+        kernel also writes K/V into the cache."""
         T = x.shape[0]
         if self.triton_qk:
             from qengine.kernels.qk_norm_rope import qk_norm_rope_
 
             qkv = self.qkv_proj(x)
             # One kernel: per head, normalize then rotate, written back into qkv (and, when
-            # given a cache, K and V written to their cache rows in the same launch).
-            write = kv_cache is not None and cache_positions is not None
+            # given cache rows, K and V written to them in the same launch).
             qk_norm_rope_(qkv, self.q_norm.weight, self.k_norm.weight, cos, sin,
-                          self.num_heads, self.num_kv_heads, self.q_norm.eps,
-                          kv_cache.k[self.layer_idx] if write else None,
-                          kv_cache.v[self.layer_idx] if write else None,
-                          cache_positions if write else None)
+                          self.num_heads, self.num_kv_heads, self.q_norm.eps, k_rows, v_rows, rows)
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             return (q.view(T, self.num_heads, self.head_dim), k.view(T, self.num_kv_heads, self.head_dim),
                     v.view(T, self.num_kv_heads, self.head_dim))
@@ -176,14 +174,28 @@ class Qwen3Attention(nn.Module):
     def forward(
         self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
         kv_cache: KVCache | None = None, start_pos: int = 0, decode_positions: torch.Tensor | None = None,
-        cache_positions: torch.Tensor | None = None,
+        cache_positions: torch.Tensor | None = None, batch=None,
     ) -> torch.Tensor:
-        """decode_positions: graph-style decode (paged attention, position as a GPU tensor).
+        """batch (phase 3): a batch of requests over the paged cache; everything the step needs
+        (slots to write, wrappers to attend with) is in it, kv_cache/start_pos are unused.
+        decode_positions: graph-style decode (paged attention, position as a GPU tensor).
         cache_positions: GPU positions of the T tokens, given when the Triton QK kernel writes
         K/V into the cache itself (then no separate store)."""
         T = x.shape[0]
+        if batch is not None:
+            k_rows, v_rows = batch.cache.slots(self.layer_idx)
+            if self.triton_qk:  # K/V written by the QK kernel itself, at the slots
+                q, k, v = self.qkv_proj_norm_rope(x, cos, sin, k_rows, v_rows, batch.slot_mapping)
+            else:
+                q, k, v = self.qkv_proj_norm_rope(x, cos, sin)
+                k_rows.index_copy_(0, batch.slot_mapping, k)
+                v_rows.index_copy_(0, batch.slot_mapping, v)
+            out = batch.attend(self.layer_idx, q)
+            return self.o_proj(out.view(T, self.num_heads * self.head_dim))
         fused_write = self.triton_qk and cache_positions is not None
-        q, k, v = self.qkv_proj_norm_rope(x, cos, sin, kv_cache if fused_write else None, cache_positions)
+        q, k, v = self.qkv_proj_norm_rope(x, cos, sin, kv_cache.k[self.layer_idx] if fused_write else None,
+                                          kv_cache.v[self.layer_idx] if fused_write else None,
+                                          cache_positions if fused_write else None)
 
         if decode_positions is not None:
             # Graph-capturable decode: the position is a GPU tensor, the length comes from the
@@ -227,8 +239,8 @@ class Qwen3DecoderLayer(nn.Module):
 
     def forward_residual(
         self, x: torch.Tensor, residual: torch.Tensor | None, cos: torch.Tensor, sin: torch.Tensor,
-        kv_cache: KVCache, start_pos: int, decode_positions: torch.Tensor | None = None,
-        cache_positions: torch.Tensor | None = None,
+        kv_cache: KVCache | None, start_pos: int, decode_positions: torch.Tensor | None = None,
+        cache_positions: torch.Tensor | None = None, batch=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Engine path: same math as forward(), regrouped so every residual add sits right
         before a norm and the two can run as one fused kernel (the vLLM / SGLang layout).
@@ -245,7 +257,7 @@ class Qwen3DecoderLayer(nn.Module):
             x = self.input_layernorm.first_forward(x)
         else:
             x, residual = self.input_layernorm.add_forward(x, residual)
-        x = self.self_attn(x, cos, sin, kv_cache, start_pos, decode_positions, cache_positions)
+        x = self.self_attn(x, cos, sin, kv_cache, start_pos, decode_positions, cache_positions, batch)
         x, residual = self.post_attention_layernorm.add_forward(x, residual)
         return self.mlp(x), residual
 
@@ -261,8 +273,19 @@ class Qwen3Model(nn.Module):
     def forward(
         self, input_ids: torch.Tensor, positions: torch.Tensor,
         kv_cache: KVCache | None = None, start_pos: int = 0, decode_positions: torch.Tensor | None = None,
+        batch=None,
     ) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
+        if batch is not None:
+            # Phase 3 batch: tokens of several requests, each at its own position. positions is
+            # a GPU tensor [T]; cos/sin rows are gathered from the precomputed table.
+            cos = self.rotary_emb.cos_table.index_select(0, positions)
+            sin = self.rotary_emb.sin_table.index_select(0, positions)
+            residual = None
+            for layer in self.layers:
+                x, residual = layer.forward_residual(x, residual, cos, sin, None, 0, batch=batch)
+            x, _ = self.norm.add_forward(x, residual)
+            return x
         # cos/sin shared by all 28 layers. With a cache (engine path) they are views into the
         # precomputed table (graph decode: gathered by a GPU position tensor); without one
         # (reference path) they are computed like HF does.
@@ -331,8 +354,13 @@ class Qwen3ForCausalLM(nn.Module):
     def forward(
         self, input_ids: torch.Tensor, positions: torch.Tensor | None = None, last_only: bool = False,
         kv_cache: KVCache | None = None, start_pos: int = 0, decode_positions: torch.Tensor | None = None,
+        batch=None, logits_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """input_ids: [T] int64. Returns logits [T, vocab_size] in the model dtype.
+
+        batch (phase 3, engine/model_runner.py): input_ids/positions are the flattened new
+        tokens of several requests; logits_indices (GPU [R]) picks the rows to score (the last
+        token of each request) -> [R, vocab_size].
 
         last_only=True scores only the last position (all generation needs): [1, vocab_size].
         Saves T x 151936 logits (0.3 GB at T=1000 in bf16) and matches HF generate, which
@@ -348,7 +376,9 @@ class Qwen3ForCausalLM(nn.Module):
             # Positions start at 0 for the first token of the prompt.
             positions = torch.arange(start_pos, start_pos + input_ids.shape[0], device=input_ids.device)
         # (Engine path: positions come from start_pos and the precomputed RoPE table.)
-        hidden = self.model(input_ids, positions, kv_cache, start_pos, decode_positions)
+        hidden = self.model(input_ids, positions, kv_cache, start_pos, decode_positions, batch)
+        if logits_indices is not None:
+            hidden = hidden.index_select(0, logits_indices)
         if last_only:
             hidden = hidden[-1:]
         return self.lm_head(hidden)

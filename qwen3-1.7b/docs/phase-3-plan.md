@@ -203,3 +203,21 @@ Sources consulted for the SOTA column (2026-12-17): vLLM prefix caching design d
 (docs.vllm.ai/en/latest/features/batch_invariance/), LLM-42 (arXiv 2601.17768) and Detent
 (arXiv 2611.10611) on the cost of deterministic modes, SGLang CUDA graph batch sizes (community
 notes), TensorRT-LLM CUDA graph batch size blog.
+
+**2026-12-17, sub-step 2: "same_engine" near-tie rule for batched-vs-alone comparisons (approved by
+the user, option A).** 4 requests run together with 100-token prefill chunks diverged from the
+same requests run alone at chat_thinking step 83: the two candidates were 1 bf16 step apart, the
+fp32 gap (0.2303) exceeded the ALONE run's bf16 error (0.2226) by 3%, so the phase 2 "engine"
+rule said "not a near-tie". Cause: cuBLAS picks GEMM kernels for M = 3-4 instead of GEMV, which
+rounds a few elements differently (plan section 3, measured), and 83 steps accumulate this.
+Evidence it is not a bug: teacher-forced over the same 200 decode positions, batched mean error
+vs HF fp32 0.2337, alone 0.2339, phase 1 reference 0.2847 (max 0.7355 / 0.7355 / 0.7088).
+New rule for comparisons between two runs of the SAME engine (batched vs alone; later chunked
+vs whole, preempted vs not, cache hit vs miss): accepted if |fp32 gap| <= the bf16 error of
+EITHER side, because neither side is the trusted one (the "engine" rule's reference-only budget
+exists because its reference is a different, trusted model). Engine-vs-phase-2 comparisons keep
+the "engine" rule. Guard: a new teacher-forced DECODE accuracy test inside a batch (mean error
+not above the phase 1 reference's on the same positions) next to the prefill one. Mutant check:
+decode tokens given RoPE position +1 passed EVERY token comparison (both sides carried the bug;
+greedy output barely moved over 50 tokens) and was caught only by the decode accuracy test
+(0.2946 vs reference 0.2803).

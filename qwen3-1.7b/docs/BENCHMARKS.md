@@ -314,3 +314,21 @@ Chosen: **16** (no slowdown anywhere, small tables, at most 15 wasted positions 
 
 After allocating the 1892-block pool: 6.44 GiB allocated, 815 MiB of the device still free
 (room for CUDA graphs, sub-step 5). Phase 2's contiguous cache held 4096 positions for ONE request.
+
+### Sub-step 2: batched model runner (eager, no CUDA graphs yet)
+
+`benchmarks/batch_decode_bench.py --label eager_runner`: B copies of the 29-token chat prompt,
+128 decode steps, median of 5 after 2 warmups, AC power. Ceiling = B / ((3.44 GB + B x 93 x
+112 KiB) / 370.2 GB/s).
+
+| batch | step | throughput | % of ceiling | prefill + 1st token |
+|---|---|---|---|---|
+| 1 | 10.21 ms | 97.9 tok/s | 91.3% | 10.8 ms |
+| 4 | 10.51 ms | 380.5 tok/s | 89.5% | 14.3 ms |
+| 16 | 11.03 ms | 1450.6 tok/s | 88.5% | 45.9 ms |
+| 64 | 13.30 ms | **4811.6 tok/s** | 83.7% | 155.6 ms |
+
+Peak VRAM 4.68 GiB. 64 requests: the step is 30% longer than for one, but produces 64 tokens:
+49x the bs=1 throughput (phase 3 target: >= 10x). bs=1 through the eager runner: 10.21 ms vs
+10.03 ms for phase 2's eager decode (the runner's per-step host work: Python lists, two plans);
+CUDA graphs come in sub-step 5.

@@ -241,7 +241,16 @@ class NearTieVerdict:
         # HF picking its token was itself luck. The budget never comes from our side, so a
         # buggy engine cannot widen it. That the engine is not noisier than the reference is
         # checked over ~1000 positions in test_kv_cache.py (a single position is a coin flip).
-        return abs(self.fp32_gap) <= self.ref_error
+        if self.rule == "engine":
+            return abs(self.fp32_gap) <= self.ref_error
+        # "same_engine" rule (phase 3 change log, sub-step 2): both sides are runs of the SAME
+        # engine that differ only in batch composition (cuBLAS picks other kernels for other
+        # batch sizes, so roundings differ). Neither side is the trusted one, so the budget is
+        # the bf16 error of either side, as in the phase 1 rule but without its one-step limit
+        # on the gap (fused kernels, see "engine"). A bug in the batched path that inflates its
+        # error is caught by the batched teacher-forced accuracy tests (prefill and decode:
+        # mean error not above the phase 1 reference's), not here.
+        return abs(self.fp32_gap) <= self.bf16_error
 
     def __str__(self) -> str:
         return (f"step {self.step}: ours {self.ours} vs ref {self.ref}; bf16 gap {self.bf16_gap:.4f} "
@@ -253,8 +262,8 @@ class NearTieVerdict:
 def near_tie_verdict(step, ours_tok, ref_tok, ours_logits, ref_logits, fp32_logits, rule="phase1") -> NearTieVerdict:
     """phase1 rule: (1) reference bf16 top-2 gap within one bf16 step AND (2) fp32 gap between
     the two competing tokens below the bf16 error measured at this position.
-    engine rule: see NearTieVerdict.ok."""
-    assert rule in ("phase1", "engine")
+    engine and same_engine rules: see NearTieVerdict.ok."""
+    assert rule in ("phase1", "engine", "same_engine")
     top2 = ref_logits.topk(2).values
     top = fp32_logits.topk(50).indices
     ours_err = (ours_logits[top] - fp32_logits[top]).abs().max().item()
