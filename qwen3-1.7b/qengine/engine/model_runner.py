@@ -28,6 +28,10 @@ from qengine.cache.paged_kv_cache import PagedKVCache, SequenceBlocks, page_tabl
 from qengine.model.layers.attention import _fi
 
 WORKSPACE_BYTES = 128 << 20  # per wrapper; FlashInfer's recommended split-KV scratch size
+# Decode-only steps replay a CUDA graph captured for the smallest of these sizes >= the number of
+# requests (padded). Dense at small sizes, where padding would be relatively expensive; vLLM and
+# SGLang use similar lists.
+GRAPH_BATCH_SIZES = (1, 2, 4, 8, 16, 24, 32, 48, 64)
 
 
 @dataclass
@@ -61,9 +65,35 @@ class BatchAttention:
         return out
 
 
+class _DecodeGraph:
+    """One captured decode step for exactly B requests (phase 3, sub-step 5).
+
+    Static GPU buffers the graph reads: ids, positions and slots (one [3, B] tensor, filled by a
+    single copy per step) and FlashInfer's page-table buffers (filled by plan()). Rows beyond the
+    real requests are padding: token 0 at position 0, writing its K/V to slot 0, which belongs to
+    the null block (never handed out), and attending over that block only. Their logits are
+    computed and thrown away; each row of every GEMM is independent, so they cannot affect the
+    real rows' values."""
+
+    def __init__(self, runner: "ModelRunner", B: int):
+        dev = runner.device
+        self.B = B
+        self.inputs = torch.zeros(3, B, dtype=torch.int64, device=dev)  # ids, positions, slots
+        max_pages = runner.cache.pool.num_blocks + 1 + B  # every block + one per padded row
+        self.indptr = torch.zeros(B + 1, dtype=torch.int32, device=dev)
+        self.indices = torch.zeros(max_pages, dtype=torch.int32, device=dev)
+        self.last = torch.zeros(B, dtype=torch.int32, device=dev)
+        self.wrapper = _fi().BatchDecodeWithPagedKVCacheWrapper(
+            runner._ws[0], "NHD", use_cuda_graph=True, use_tensor_cores=False,
+            paged_kv_indptr_buffer=self.indptr, paged_kv_indices_buffer=self.indices,
+            paged_kv_last_page_len_buffer=self.last)
+        self.graph: torch.cuda.CUDAGraph | None = None
+        self.logits: torch.Tensor | None = None
+
+
 class ModelRunner:
     def __init__(self, model, cache: PagedKVCache, max_batched_tokens: int = 2048,
-                 max_model_len: int | None = None):
+                 max_model_len: int | None = None, cuda_graph: bool | None = None):
         self.model = model
         self.cache = cache
         self.max_batched_tokens = max_batched_tokens
@@ -82,8 +112,10 @@ class ModelRunner:
         self.prefill_wrapper = fi.BatchPrefillWithPagedKVCacheWrapper(self._ws[1], "NHD")
         # One pinned host buffer for the per-step int64 arrays: a single async copy per step.
         # Layout: [input_ids T | positions T | slot_mapping T | logits_indices R], R <= T.
-        self._host = torch.empty(4 * max_batched_tokens, dtype=torch.int64, pin_memory=True)
-        self._dev = torch.empty(4 * max_batched_tokens, dtype=torch.int64, device=dev)
+        # (also holds a decode graph's 3 x B inputs, B <= 64, when the token budget is small)
+        n = max(4 * max_batched_tokens, 3 * max(GRAPH_BATCH_SIZES))
+        self._host = torch.empty(n, dtype=torch.int64, pin_memory=True)
+        self._dev = torch.empty(n, dtype=torch.int64, device=dev)
         # The copy is asynchronous: before the host buffer is overwritten for the next step, the
         # previous step's copy must have finished (else the GPU could read the NEW step's ids).
         self._copied = torch.cuda.Event()
@@ -91,12 +123,93 @@ class ModelRunner:
         cfg = model.cfg
         self._heads = (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim)
         self.scale = cfg.head_dim ** -0.5
+        if cuda_graph is None:
+            cuda_graph = model.engine is not None and model.engine.cuda_graph
+        self.cuda_graph = cuda_graph
+        self.graphs: dict[int, _DecodeGraph] = {}
+        self.graph_pool = torch.cuda.graph_pool_handle() if cuda_graph else None
+
+    def set_cache(self, cache: PagedKVCache) -> None:
+        """Point the runner at another KV cache (the engine profiles memory on a small scratch
+        cache first). Only before graphs are captured: they bake in the cache's address."""
+        if self.graphs:
+            raise RuntimeError("decode graphs were captured for the old cache")
+        self.cache = cache
+
+    # ---------------- CUDA graphs for decode-only steps (sub-step 5) ----------------
+
+    def _plan_graph(self, g: _DecodeGraph, tables: list[list[int]], lens: list[int]) -> None:
+        pad = g.B - len(tables)
+        indptr, indices, last = page_table_arrays(tables + [[0]] * pad, lens + [1] * pad, self.cache.block_size)
+        Hq, Hkv, D = self._heads
+        g.wrapper.plan(indptr, indices, last, Hq, Hkv, D, self.cache.block_size,
+                       q_data_type=self.dtype, sm_scale=self.scale)
+
+    def _graph_model_step(self, g: _DecodeGraph) -> torch.Tensor:
+        batch = BatchAttention(self.cache, g.inputs[2], g.B, g.wrapper, None)
+        return self.model(g.inputs[0], g.inputs[1], batch=batch)  # logits of all B rows
+
+    @torch.no_grad()
+    def capture(self, B: int) -> None:
+        """Capture the decode step for B requests. The KV cache must already exist (the graph
+        bakes in its address). Captures are made largest first by capture_all(), so smaller
+        graphs reuse the shared memory pool instead of adding to it."""
+        g = _DecodeGraph(self, B)
+        self._plan_graph(g, [], [])  # all rows padding: a valid plan to warm up and capture with
+        # Warm-up on a side stream (first-call work must not happen inside the capture). The
+        # inputs are all zeros: K/V written to slot 0 of the null block, harmless.
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                self._graph_model_step(g)
+        torch.cuda.current_stream().wait_stream(side)
+        g.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g.graph, pool=self.graph_pool):
+            g.logits = self._graph_model_step(g)
+        self.graphs[B] = g
+
+    def capture_all(self, max_batch: int = 64) -> None:
+        for B in sorted((b for b in GRAPH_BATCH_SIZES if b <= max_batch), reverse=True):
+            if B not in self.graphs:
+                self.capture(B)
+
+    def _bucket(self, R: int) -> int | None:
+        return next((b for b in GRAPH_BATCH_SIZES if b >= R), None)
+
+    def _graph_forward(self, reqs: list[StepRequest], B: int) -> torch.Tensor:
+        if B not in self.graphs:
+            self.capture(B)
+        g = self.graphs[B]
+        R = len(reqs)
+        ids = [r.tokens[0] for r in reqs]
+        pos = [r.start for r in reqs]
+        slots = [r.seq.slot_mapping(r.start, r.start + 1)[0] for r in reqs]
+        pad = [0] * (B - R)
+        h = self._host
+        self._copied.synchronize()
+        h[:3 * B] = torch.tensor(ids + pad + pos + pad + slots + pad)
+        g.inputs.view(-1).copy_(h[:3 * B], non_blocking=True)  # one copy for all three
+        self._copied.record()
+        self._plan_graph(g, [r.seq.block_ids() for r in reqs], [r.start + 1 for r in reqs])
+        g.graph.replay()
+        # A VIEW into the graph's static output: valid until the next replay of this graph.
+        return g.logits[:R]
 
     @torch.no_grad()
     def forward(self, reqs: list[StepRequest], all_logits: bool = False) -> torch.Tensor:
         """Logits [len(reqs), vocab] of each request's last new token, in the order of reqs.
         all_logits=True (tests): logits of EVERY new token [T, vocab], in the reordered token
-        order (decodes first), for teacher-forced accuracy checks."""
+        order (decodes first), for teacher-forced accuracy checks.
+        A decode-only step of <= 64 requests replays a CUDA graph; the result is then a view of
+        the graph's output buffer, overwritten by the next replay (read or copy it first)."""
+        if self.cuda_graph and not all_logits and all(len(r.tokens) == 1 for r in reqs):
+            B = self._bucket(len(reqs))
+            if B is not None:
+                for r in reqs:
+                    if r.start + 1 > self.max_model_len:
+                        raise ValueError(f"request reaches {r.start + 1} positions, max_model_len={self.max_model_len}")
+                return self._graph_forward(reqs, B)
         bs = self.cache.block_size
         # Decodes first (one new token), then prefills; sorted() is stable, so the original
         # order is kept inside each group.

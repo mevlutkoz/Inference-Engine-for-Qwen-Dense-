@@ -362,3 +362,27 @@ costs about one weight read like a decode step. Engine test: 4 requests sharing 
 prefix, requests 2-4 hit exactly 59 blocks each (2832 of 3882 looked-up tokens). Random scheduler
 workloads (half of the prompts sharing a prefix): hit rate 24-33%, and preemptions drop from
 44-72 to 21-27 per run because a preempted request finds its own blocks again.
+
+### Sub-step 5: CUDA graphs for decode batches
+
+`benchmarks/batch_decode_bench.py` (`--eager` for the A/B), 128 new tokens, median of 5,
+AC power, interleaved rounds (eager, then graphs):
+
+| batch | eager step | graph step | graph tok/s | % of batch ceiling |
+|---|---|---|---|---|
+| 1 | 10.24 ms | **10.03 ms** | 99.7 | 93.0% |
+| 4 | 10.51 ms | 10.32 ms | 387.4 | 91.2% |
+| 16 | 11.03 ms | 10.84 ms | 1476.6 | 90.0% |
+| 64 | 13.14 ms | 12.86 ms | 4976.3 | 86.6% |
+
+bs=1 = 99.7 tok/s (target >= 98.6; phase 2 single-request engine: 100.6). The gain is ~0.2-0.3 ms
+per step at every size: the CPU launch time hidden behind the GPU. A separate run of the same
+graph bench gave 99.3 / 387.6 / 1469.8 / 4978.9 tok/s. On battery (first, discarded run) the same
+bench gave 76.9 tok/s at bs=1: the AC check matters.
+
+Memory: the 9 graphs (B = 64..1, one shared pool) cost **304 MiB** of device memory (162 MiB
+reserved by PyTorch, 142 MiB driver-side graph objects), measured with mem_get_info; capture
+takes 0.9 s. The engine now sizes the KV pool after holding this back and after profiling the
+worst step with the real runner: 1314 blocks (21k positions) at util 0.9, and a 2000-token
+prefill + 64 decodes peaks at 85.7% of the device. (Before: 1588 blocks sized without the
+runner's workspaces and graphs, which reached 91.9%, over the 90% limit.)

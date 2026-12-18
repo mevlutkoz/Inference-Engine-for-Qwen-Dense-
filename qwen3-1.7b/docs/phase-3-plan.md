@@ -239,3 +239,13 @@ their requests share token ids, so with caching they would test cache hits inste
 policy (the policy is unchanged). The random invariant test was strengthened rather than kept:
 "blocks held == blocks taken" assumed no sharing; it now checks that every block's ref_cnt
 equals the number of running requests holding it, and runs with caching on and off.
+
+**2026-12-18, sub-step 5: decode CUDA graphs done.** Sizes 1,2,4,8,16,24,32,48,64, captured
+largest first into one pool at engine start; padded rows use token 0 / position 0 / slot 0
+(the null block). Mixed and prefill steps stay eager. Two findings changed the memory
+accounting: (1) the profile run measured allocated instead of reserved bytes and left < 2 MiB of
+slack, so the profiled-pool test failed when graphs existed in the process; it now measures the
+growth of reserved memory and takes "in use" from the driver; (2) the engine profiles with the
+real ModelRunner (its workspaces count) and holds back the measured graph memory (304 MiB). The
+result is conservative (85.7% peak at util 0.9); tightening it is left open. The phase 2
+contiguous path stays: phase 2 tests and the profiler still use it.

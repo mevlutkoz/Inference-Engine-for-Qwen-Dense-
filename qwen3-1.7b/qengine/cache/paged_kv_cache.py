@@ -112,14 +112,16 @@ def profile_num_blocks(model, max_batched_tokens: int, gpu_memory_utilization: f
                        reserve_bytes: int = 0) -> dict:
     """How many KV blocks fit, measured instead of guessed (vLLM's "profile run"):
 
-        KV budget = total VRAM x utilization - weights - peak activations - non-torch memory - reserve
+        KV budget = total VRAM x utilization - in use now - peak activations - reserve
 
-    - weights: what is allocated now (the model is loaded, nothing else yet);
+    - in use now: everything the process holds on the device after loading the model (weights,
+      CUDA context, cuBLAS/FlashInfer workspaces), read from the driver (mem_get_info);
     - peak activations: measured by running one prefill of max_batched_tokens tokens, the
-      largest forward the scheduler will ever issue (its token budget);
-    - non-torch memory: the CUDA context, cuBLAS/FlashInfer workspaces etc. (used by the
-      process but not by PyTorch's allocator);
-    - reserve: room for later allocations (CUDA graph pools, sub-step 5).
+      largest forward the scheduler will ever issue (its token budget). Measured as the growth
+      of what PyTorch's allocator RESERVES from the device, not of what tensors use: the
+      allocator works in 2 MiB segments and fragments, and reserved memory is what is gone
+      (sub-step 5: an allocated-based estimate left < 2 MiB of slack and was exceeded);
+    - reserve: room for later allocations, e.g. CUDA graphs (measured by the engine).
     """
     from qengine.cache.kv_cache import KVCache
     from qengine.engine.generate import generate
@@ -127,23 +129,30 @@ def profile_num_blocks(model, max_batched_tokens: int, gpu_memory_utilization: f
     dev = next(model.parameters()).device
     torch.cuda.synchronize(dev)
     torch.cuda.empty_cache()
-    weights = torch.cuda.memory_allocated(dev)
-    # Profile with a contiguous cache just big enough: its own bytes are excluded below, so
-    # what remains is the activation peak of the forward pass itself.
+    weights = torch.cuda.memory_allocated(dev)  # for the report
+    # Profile with a contiguous cache just big enough: it is allocated BEFORE the baseline, so
+    # what grows afterwards is the forward pass itself.
     scratch = KVCache(model.cfg, max_batched_tokens + 16, dev, model.model.embed_tokens.weight.dtype)
-    before = torch.cuda.memory_allocated(dev)
+    torch.cuda.synchronize(dev)
+    before = torch.cuda.memory_reserved(dev)
     torch.cuda.reset_peak_memory_stats(dev)
     generate(model, scratch, [1000] * max_batched_tokens, 1, set(), ignore_eos=True)
     torch.cuda.synchronize(dev)
-    activations = torch.cuda.max_memory_allocated(dev) - before
+    activations = torch.cuda.max_memory_reserved(dev) - before
     del scratch
     torch.cuda.empty_cache()
     free, total = torch.cuda.mem_get_info(dev)
-    non_torch = (total - free) - torch.cuda.memory_reserved(dev)
-    budget = int(total * gpu_memory_utilization) - weights - activations - non_torch - reserve_bytes
+    in_use = total - free
+    non_torch = in_use - torch.cuda.memory_reserved(dev)
+    return kv_budget(model, total, in_use, weights, non_torch, activations, reserve_bytes, gpu_memory_utilization)
+
+
+def kv_budget(model, total, in_use, weights, non_torch, activations, reserve, utilization) -> dict:
+    """KV budget = total x utilization - in use now - peak activations - reserve, in blocks."""
+    budget = int(total * utilization) - in_use - activations - reserve
     per_block = bytes_per_block(model.cfg, model.model.embed_tokens.weight.dtype)
-    return {"total": total, "weights": weights, "activations": activations, "non_torch": non_torch,
-            "reserve": reserve_bytes, "budget": budget, "bytes_per_block": per_block,
+    return {"total": total, "in_use": in_use, "weights": weights, "activations": activations,
+            "non_torch": non_torch, "reserve": reserve, "budget": budget, "bytes_per_block": per_block,
             "num_blocks": max(0, budget // per_block)}
 
 

@@ -111,3 +111,5 @@ Every term is added the first time it is used. Turkish explanations are for the 
 | Cache hit / hit rate | A lookup that finds the block already cached; hit rate = cached tokens / looked-up tokens. | Cache'te bulunma ve oranı. | 3 |
 | Eviction | Dropping a cached block's contents so the block can be reused for new data. | Cache'teki bloğu yeni veri için boşaltmak. | 3 |
 | Radix tree | A prefix tree whose edges hold token runs; SGLang's alternative way to find shared prefixes token by token. | Token dizileri üzerinde prefix ağacı (SGLang). | 3 |
+| Graph bucket / padding | Graphs are captured for a fixed list of batch sizes; a batch of R requests replays the smallest captured size >= R, filling the extra rows with dummy requests. | Yakalanmış en yakın büyük batch boyutuna dolgu satırlarıyla tamamlamak. | 3 |
+| Graph memory pool | A private allocator pool shared by several CUDA graphs captured one after another, so smaller graphs reuse the memory of the largest. | Graph'ların ortak kullandığı özel bellek havuzu. | 3 |

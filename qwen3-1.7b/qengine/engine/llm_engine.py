@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import torch
 
-from qengine.cache.paged_kv_cache import PagedKVCache, profile_num_blocks
+from qengine.cache.paged_kv_cache import PagedKVCache
 from qengine.engine.model_runner import ModelRunner, StepRequest
 from qengine.engine.request import Request, SamplingParams
 from qengine.engine.scheduler import Scheduler
@@ -25,14 +25,87 @@ class LLMEngine:
                  max_batched_tokens: int = 2048, max_num_seqs: int = 64, max_model_len: int | None = None,
                  gpu_memory_utilization: float = 0.90, enable_prefix_caching: bool = True):
         dtype = model.model.embed_tokens.weight.dtype
-        if num_blocks is None:  # measured: whatever memory the weights and activations leave
-            num_blocks = profile_num_blocks(model, max_batched_tokens, gpu_memory_utilization)["num_blocks"]
-        self.cache = PagedKVCache(model.cfg, num_blocks, next(model.parameters()).device, dtype)
-        self.runner = ModelRunner(model, self.cache, max_batched_tokens, max_model_len)
+        dev = next(model.parameters()).device
+        use_graphs = model.engine is not None and model.engine.cuda_graph
+        self.memory: dict = {}
+        if num_blocks is None:
+            # Sized by measurement (vLLM's profile run), with the real runner so that its
+            # FlashInfer workspaces and buffers are counted: whatever weights, runner, worst-case
+            # activations and CUDA graphs leave of total x utilization goes to the KV pool.
+            reserve = self._measure_graph_memory(model, max_batched_tokens, max_num_seqs) if use_graphs else 0
+            scratch = PagedKVCache(model.cfg, max_batched_tokens // 16 + 2, dev, dtype)
+            self.runner = ModelRunner(model, scratch, max_batched_tokens, max_model_len)
+            self.memory = self._profile(model, max_batched_tokens, reserve, gpu_memory_utilization)
+            num_blocks = self.memory["num_blocks"]
+            del scratch
+        else:
+            self.runner = None
+        self.cache = PagedKVCache(model.cfg, num_blocks, dev, dtype)
+        if self.runner is None:
+            self.runner = ModelRunner(model, self.cache, max_batched_tokens, max_model_len)
+        else:
+            self.runner.set_cache(self.cache)
+        if self.runner.cuda_graph:
+            self.runner.capture_all(max_num_seqs)  # at startup, like vLLM: no capture stalls later
         self.scheduler = Scheduler(self.cache.pool, max_batched_tokens, max_num_seqs, self.runner.max_model_len,
                                    enable_prefix_caching)
         self.eos_token_ids = frozenset(eos_token_ids)
         self.num_steps = 0
+
+    def _profile(self, model, T: int, reserve: int, utilization: float) -> dict:
+        """Run the worst step the scheduler can issue on the scratch cache: one prefill filling the
+        token budget next to 1-token requests (they take the decode kernels), then measure."""
+        from qengine.cache.paged_kv_cache import SequenceBlocks, kv_budget
+
+        dev = self.runner.device
+        pool = self.runner.cache.pool
+        torch.cuda.synchronize(dev)
+        torch.cuda.empty_cache()
+        weights = torch.cuda.memory_allocated(dev)
+        n_dec = min(63, T // 2)
+        big = SequenceBlocks()
+        big.grow(pool, T - n_dec)
+        small = SequenceBlocks()
+        small.grow(pool, 1)
+        reqs = [StepRequest(big, [1000] * (T - n_dec), 0)] + [StepRequest(small, [5], 0)] * n_dec
+        torch.cuda.synchronize(dev)
+        before = torch.cuda.memory_reserved(dev)
+        torch.cuda.reset_peak_memory_stats(dev)
+        for _ in range(2):  # the second run sees the steady state (lazily created buffers exist)
+            self.runner.forward(reqs).argmax(-1).tolist()
+        torch.cuda.synchronize(dev)
+        activations = torch.cuda.max_memory_reserved(dev) - before
+        big.free(pool)
+        small.free(pool)
+        self.runner.cache = None  # drop the scratch cache's memory before reading what stays
+        torch.cuda.empty_cache()
+        free, total = torch.cuda.mem_get_info(dev)
+        in_use = total - free
+        return kv_budget(model, total, in_use, weights, in_use - torch.cuda.memory_reserved(dev),
+                         activations, reserve, utilization)
+
+    @staticmethod
+    def _measure_graph_memory(model, max_batched_tokens: int, max_num_seqs: int) -> int:
+        """Device memory the decode CUDA graphs will take (their private memory pool, the
+        driver's graph objects, FlashInfer's per-wrapper buffers): capture them all once on a
+        2-block cache, read the driver's free memory before and after, throw them away. The KV
+        pool is then sized with this much held back; the real graphs are captured after the
+        pool exists (they bake in its address). Measured for Qwen3-1.7B: ~300 MiB."""
+        import gc
+
+        dev = next(model.parameters()).device
+        tiny = PagedKVCache(model.cfg, 2, dev, model.model.embed_tokens.weight.dtype)
+        runner = ModelRunner(model, tiny, max_batched_tokens, cuda_graph=True)
+        torch.cuda.synchronize(dev)
+        torch.cuda.empty_cache()
+        free0, _ = torch.cuda.mem_get_info(dev)
+        runner.capture_all(max_num_seqs)
+        torch.cuda.synchronize(dev)
+        free1, _ = torch.cuda.mem_get_info(dev)
+        del runner, tiny
+        gc.collect()
+        torch.cuda.empty_cache()
+        return free0 - free1
 
     def add_request(self, prompt_ids: list[int], params: SamplingParams | None = None,
                     request_id: str | None = None) -> Request:

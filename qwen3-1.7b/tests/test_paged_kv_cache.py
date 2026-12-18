@@ -237,7 +237,8 @@ def test_profiled_pool_fits_with_the_largest_forward():
     model, _ = build_model("models/Qwen3-1.7B", "cuda", torch.bfloat16, engine=EngineConfig())
     tokens, util = 512, 0.90
     r = profile_num_blocks(model, tokens, util)
-    assert r["budget"] == int(r["total"] * util) - r["weights"] - r["activations"] - r["non_torch"] - r["reserve"]
+    assert r["budget"] == int(r["total"] * util) - r["in_use"] - r["activations"] - r["reserve"]
+    assert r["in_use"] >= r["weights"] + r["non_torch"]
     assert r["activations"] > 0 and r["num_blocks"] * r["bytes_per_block"] <= r["budget"]
     print(f"\n{r['num_blocks']} blocks = {r['num_blocks'] * 16} positions, "
           f"activations {r['activations'] / 2**20:.0f} MiB, non-torch {r['non_torch'] / 2**20:.0f} MiB")
