@@ -4,37 +4,52 @@
   {
    "rows": 1,
    "mode": "greedy (argmax)",
-   "us": 16.6
+   "us": 17.8
   },
   {
    "rows": 1,
    "mode": "T=1.0 (full: probs)",
-   "us": 111.6
+   "us": 115.2
   },
   {
    "rows": 1,
    "mode": "T=1.0 p=0.9 (full: fused)",
-   "us": 137.7
+   "us": 138.9
   },
   {
    "rows": 1,
    "mode": "T=1.0 min_p=0.05 (full: probs)",
-   "us": 143.7
+   "us": 144.9
   },
   {
    "rows": 1,
    "mode": "T=0.6 k=20 p=0.95 (top-k path)",
-   "us": 200.7
+   "us": 201.8
   },
   {
    "rows": 1,
    "mode": "T=0.7 k=20 p=0.8 (top-k path)",
-   "us": 200.7
+   "us": 201.8
+  },
+  {
+   "rows": 1,
+   "mode": "seeded T=1.0",
+   "us": 245.8
+  },
+  {
+   "rows": 1,
+   "mode": "seeded T=1.0 p=0.9 (full sort)",
+   "us": 425.1
+  },
+  {
+   "rows": 1,
+   "mode": "seeded T=0.6 k=20 p=0.95",
+   "us": 344.3
   },
   {
    "rows": 1,
    "mode": "T=0.6 k=20 p=0.95 sort-based torch",
-   "us": 169.8
+   "us": 168.6
   },
   {
    "rows": 16,
@@ -44,67 +59,97 @@
   {
    "rows": 16,
    "mode": "T=1.0 (full: probs)",
-   "us": 226.8
+   "us": 228.0
   },
   {
    "rows": 16,
    "mode": "T=1.0 p=0.9 (full: fused)",
-   "us": 269.5
+   "us": 270.7
   },
   {
    "rows": 16,
    "mode": "T=1.0 min_p=0.05 (full: probs)",
-   "us": 304.0
+   "us": 305.1
   },
   {
    "rows": 16,
    "mode": "T=0.6 k=20 p=0.95 (top-k path)",
-   "us": 281.4
+   "us": 282.6
   },
   {
    "rows": 16,
    "mode": "T=0.7 k=20 p=0.8 (top-k path)",
-   "us": 280.2
+   "us": 282.6
+  },
+  {
+   "rows": 16,
+   "mode": "seeded T=1.0",
+   "us": 362.1
+  },
+  {
+   "rows": 16,
+   "mode": "seeded T=1.0 p=0.9 (full sort)",
+   "us": 989.0
+  },
+  {
+   "rows": 16,
+   "mode": "seeded T=0.6 k=20 p=0.95",
+   "us": 474.3
   },
   {
    "rows": 16,
    "mode": "T=0.6 k=20 p=0.95 sort-based torch",
-   "us": 1335.7
+   "us": 1340.5
   },
   {
    "rows": 64,
    "mode": "greedy (argmax)",
-   "us": 46.3
+   "us": 47.5
   },
   {
    "rows": 64,
    "mode": "T=1.0 (full: probs)",
-   "us": 1164.8
+   "us": 1174.3
   },
   {
    "rows": 64,
    "mode": "T=1.0 p=0.9 (full: fused)",
-   "us": 1487.7
+   "us": 1487.1
   },
   {
    "rows": 64,
    "mode": "T=1.0 min_p=0.05 (full: probs)",
-   "us": 1763.2
+   "us": 1775.0
   },
   {
    "rows": 64,
    "mode": "T=0.6 k=20 p=0.95 (top-k path)",
-   "us": 653.0
+   "us": 664.9
   },
   {
    "rows": 64,
    "mode": "T=0.7 k=20 p=0.8 (top-k path)",
-   "us": 652.4
+   "us": 664.3
+  },
+  {
+   "rows": 64,
+   "mode": "seeded T=1.0",
+   "us": 835.9
+  },
+  {
+   "rows": 64,
+   "mode": "seeded T=1.0 p=0.9 (full sort)",
+   "us": 3737.7
+  },
+  {
+   "rows": 64,
+   "mode": "seeded T=0.6 k=20 p=0.95",
+   "us": 1076.9
   },
   {
    "rows": 64,
    "mode": "T=0.6 k=20 p=0.95 sort-based torch",
-   "us": 7274.1
+   "us": 7290.2
   }
  ]
 }

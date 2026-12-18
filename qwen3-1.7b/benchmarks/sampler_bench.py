@@ -69,12 +69,15 @@ def main():
         "T=1.0 min_p=0.05 (full: probs)": SamplingParams(temperature=1.0, min_p=0.05),
         "T=0.6 k=20 p=0.95 (top-k path)": SamplingParams(temperature=0.6, top_k=20, top_p=0.95),
         "T=0.7 k=20 p=0.8 (top-k path)": SamplingParams(temperature=0.7, top_k=20, top_p=0.8),
+        "seeded T=1.0": SamplingParams(temperature=1.0, seed=1),
+        "seeded T=1.0 p=0.9 (full sort)": SamplingParams(temperature=1.0, top_p=0.9, seed=1),
+        "seeded T=0.6 k=20 p=0.95": SamplingParams(temperature=0.6, top_k=20, top_p=0.95, seed=1),
     }
     rows = []
     for R in (1, 16, 64):
         logits = (torch.randn(R, V, device="cuda") * 3).to(torch.bfloat16)
         for name, p in modes.items():
-            us = time_call(lambda: sampler(logits, [p] * R))
+            us = time_call(lambda: sampler(logits, [p] * R, list(range(R))))
             rows.append({"rows": R, "mode": name, "us": round(us, 1)})
         us = time_call(lambda: sort_based(logits, 0.6, 20, 0.95))
         rows.append({"rows": R, "mode": "T=0.6 k=20 p=0.95 sort-based torch", "us": round(us, 1)})

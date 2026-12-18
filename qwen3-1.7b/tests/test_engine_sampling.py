@@ -6,7 +6,9 @@ batch numerics:
   * greedy requests that share every step with sampling requests produce exactly the tokens
     they produce alone (the sampler's greedy rows are untouched by their neighbours);
   * the same torch seed and the same batch give the same sampled outputs;
-  * sampling requests really sample (their output differs from greedy) and stay in the vocab.
+  * sampling requests really sample (their output differs from greedy) and stay in the vocab;
+  * seeded requests (sub-step 2) give bit-identical outputs alone, all together with chunked
+    prefill, and under preemption with recompute in a pool too small for all of them.
 """
 
 import gc
@@ -37,7 +39,7 @@ def setup():
     # steps mix rows that sample with rows that do not (mid-prompt chunks).
     eng = LLMEngine(model, tok.eos_token_ids, num_blocks=300, max_batched_tokens=256,
                     enable_prefix_caching=False)
-    yield tok, eng, _prompts(tok)
+    yield tok, eng, _prompts(tok), model
     del eng, model
     gc.collect()
     torch.cuda.empty_cache()
@@ -51,7 +53,7 @@ def _mixed_run(eng, prompts, seed):
 
 
 def test_greedy_rows_unaffected_by_sampling_neighbours(setup):
-    tok, eng, prompts = setup
+    tok, eng, prompts, _ = setup
     alone = {n: eng.generate([prompts[n]], COLD)[0].output_ids for n in GREEDY}
     mixed = _mixed_run(eng, prompts, seed=0)
     for n in GREEDY:
@@ -59,14 +61,14 @@ def test_greedy_rows_unaffected_by_sampling_neighbours(setup):
 
 
 def test_same_seed_same_batch_same_samples(setup):
-    tok, eng, prompts = setup
+    tok, eng, prompts, _ = setup
     a, b, c = (_mixed_run(eng, prompts, s) for s in (11, 11, 12))
     assert a == b
     assert any(a[n] != c[n] for n in SAMPLED)  # another seed really changes the samples
 
 
 def test_sampled_requests_sample(setup):
-    tok, eng, prompts = setup
+    tok, eng, prompts, _ = setup
     greedy = {n: eng.generate([prompts[n]], COLD)[0].output_ids for n in SAMPLED}
     mixed = _mixed_run(eng, prompts, seed=3)
     vocab = eng.sampler.vocab_size
@@ -74,3 +76,25 @@ def test_sampled_requests_sample(setup):
         assert len(mixed[n]) == NEW and all(0 <= t < vocab for t in mixed[n])
     assert any(mixed[n] != greedy[n] for n in SAMPLED)
     print("\n" + tok.decode(mixed["rope"]))
+
+
+def test_seeded_requests_identical_alone_batched_and_preempted(setup):
+    tok, eng, prompts, model = setup
+    names = GREEDY + SAMPLED
+    params = {n: SamplingParams(max_new_tokens=NEW, ignore_eos=True, temperature=0.8, top_k=40, top_p=0.95,
+                                seed=1000 + i) for i, n in enumerate(names)}
+    torch.manual_seed(0)  # must not matter: seeded rows never touch the shared generator
+    alone = {n: eng.generate([prompts[n]], params[n])[0].output_ids for n in names}
+    torch.manual_seed(1)
+    together = eng.generate([prompts[n] for n in names], [params[n] for n in names])
+    # Preemption stress: all 8 at once in 80 blocks (they need ~150), recompute on preemption.
+    small = LLMEngine(model, tok.eos_token_ids, num_blocks=1 + 80, max_batched_tokens=512,
+                      enable_prefix_caching=False)
+    stressed = small.generate([prompts[n] for n in names], [params[n] for n in names])
+    preemptions = small.scheduler.num_preemptions
+    del small
+    for n, a, b in zip(names, together, stressed):
+        assert a.output_ids == alone[n], f"batched {n}"
+        assert b.output_ids == alone[n], f"preempted {n} ({b.num_preemptions}x)"
+    print(f"\n{preemptions} preemptions; sample: {tok.decode(alone['rope'])!r}")
+    assert preemptions > 0

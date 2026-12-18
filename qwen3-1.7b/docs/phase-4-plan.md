@@ -247,3 +247,36 @@ of 64 x 151,936 values is a different story, which is why sort-free kernels matt
       was the only package added.
   - **After the fix.** 329 tests pass. Speed is unchanged: bs=1 99.7 tok/s and bs=64
     4974 tok/s, vs 99.7 and 4976 in phase 3.
+- 2026-12-18, sub-step 2 (seeded sampling):
+  - **Kernel.** `qengine/kernels/seeded_sampling.py` is an exponential race on raw logits:
+    argmax((x - x_max)/T - log E).
+    - The noise uses 64 bits from Philox, keyed by splitmix(seed, output index), with the
+      token id as counter.
+    - The filters are thresholds in logit space and **keep ties** (HF semantics): top-k is
+      x >= k-th value; min-p is x >= x_max + T ln(min_p); top-p comes from a fixed-order
+      scan over the sorted candidates.
+  - **Tests.**
+    - 9 chi-square cases.
+    - Exact bf16 ties at the top-k boundary.
+    - Token identical alone vs at rows 0/17/63 of 64-row batches with mixed neighbours.
+    - Engine (batch-invariant mode): alone == together == under preemption (9 preemptions),
+      bit-identical.
+    - Mutants caught: 24-bit noise, key without step, key with row, inclusive cumsum, strict
+      threshold, engine passing num_steps.
+  - **Bug found by the tests.** `cand[:, 0]` is a strided view that the kernel read as
+    contiguous; the kernel wrapper now makes its [S] inputs contiguous.
+  - **Kernel time (profiler).**
+
+    | case | R=1 | R=64 |
+    |---|---|---|
+    | T only | 127 µs | 323 µs |
+    | k=20, p=0.95 | 178 µs | 567 µs |
+    | top-p without top-k (full sort) | 254 µs | 3260 µs |
+
+  - **Decision:** unseeded rows stay on the faster paths of sub-step 1; seeded rows use this
+    kernel.
+  - **Open.**
+    - The race walks a whole row in one program (one SM at R=1). Splitting rows into
+      fixed-size chunks keeps batch invariance and would cut the R=1 cost; to be decided
+      with the end-to-end bs=1 numbers of sub-step 7.
+    - Seeded top-p without top-k pays a full sort.

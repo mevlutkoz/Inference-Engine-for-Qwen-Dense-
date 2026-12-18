@@ -31,6 +31,12 @@ Two ways to run the filters and the draw, chosen per batch:
                    replace a full sort of 151,936 values;
                  * otherwise: softmax here, min-p mask, FlashInfer inverse-CDF sampling over
                    the probabilities (see the comment there on why not noise-based draws).
+
+  seeded rows  rows with SamplingParams.seed: thresholds in logit space and a race whose noise
+               is keyed by (seed, output index), in our Triton kernel
+               (qengine/kernels/seeded_sampling.py). The same seed gives the same tokens in any
+               batch and after preemption. Top-k ties are kept there (HF semantics), so the kept
+               set depends on values only.
 """
 
 from __future__ import annotations
@@ -39,6 +45,7 @@ import qengine.cuda_env  # noqa: F401  (explicit: CUDA_HOME before flashinfer)
 import flashinfer.sampling as fis
 import torch
 
+from qengine.kernels.seeded_sampling import philox_key, seeded_sample
 from qengine.sampling.params import SamplingParams
 
 # Largest top_k served by the top-k path. torch.topk's cost hardly depends on k (radix select:
@@ -60,19 +67,76 @@ class Sampler:
         # before the next step writes these buffers again.
         self._f32 = torch.empty(4, rows, dtype=torch.float32, pin_memory=True)  # T, top_p, min_p, greedy
         self._i32 = torch.empty(rows, dtype=torch.int32, pin_memory=True)        # top_k
+        # Seeded rows have their own staging buffers: the unseeded path's non_blocking copies
+        # may still be queued when these are written in the same call.
+        self._s_f32 = torch.empty(3, rows, dtype=torch.float32, pin_memory=True)  # T, top_p, min_p
+        self._s_i64 = torch.empty(3, rows, dtype=torch.int64, pin_memory=True)    # row, key, top_k
         self.max_rows = rows
 
     @torch.no_grad()
-    def __call__(self, logits: torch.Tensor, params: list[SamplingParams]) -> torch.Tensor:
-        """logits: [R, V] on the GPU, params: R SamplingParams. Returns int64 tokens [R] (GPU).
-        The caller's logits are never modified."""
+    def __call__(self, logits: torch.Tensor, params: list[SamplingParams],
+                 steps: list[int] | None = None) -> torch.Tensor:
+        """logits: [R, V] on the GPU, params: R SamplingParams, steps: R output indices (how many
+        tokens each request has generated so far; required when a row has a seed). Returns int64
+        tokens [R] (GPU). The caller's logits are never modified."""
         R = logits.shape[0]
         assert len(params) == R
         if all(p.greedy for p in params):
             return logits.argmax(dim=-1)  # phases 1-3 path, unchanged
         if R > self.max_rows:
             self._alloc(max(R, 2 * self.max_rows))
+        seeded = [i for i, p in enumerate(params) if not p.greedy and p.seed is not None]
+        if not seeded:
+            return self._sample_unseeded(logits, params)
+        if steps is None or len(steps) != R:
+            raise ValueError("seeded sampling needs the output index of every row (steps)")
+        # Rows without a seed (and greedy rows) take the shared path; the seeded rows' draws from
+        # it are replaced. Splitting the batch would cost more launches than it saves.
+        if any(not p.greedy and p.seed is None for p in params):
+            tokens = self._sample_unseeded(logits, params)
+        else:
+            tokens = logits.argmax(dim=-1)
+        seeded_tokens, rows = self._sample_seeded(logits, [params[i] for i in seeded], [steps[i] for i in seeded],
+                                                  seeded)
+        tokens[rows] = seeded_tokens
+        return tokens
 
+    def _sample_seeded(self, logits, ps: list[SamplingParams], steps: list[int], rows: list[int]):
+        """The rows with a seed: thresholds in logit space, then the keyed race
+        (qengine/kernels/seeded_sampling.py). Every op here works row by row with exact or
+        elementwise arithmetic, so a row's token does not depend on the other rows."""
+        S, V = len(ps), self.vocab_size
+        f32, i64 = self._s_f32[:, :S], self._s_i64[:, :S]
+        for j, (p, step, row) in enumerate(zip(ps, steps, rows)):
+            f32[0, j], f32[1, j], f32[2, j] = p.temperature, p.top_p, p.min_p
+            i64[0, j], i64[1, j], i64[2, j] = row, philox_key(p.seed, step), p.top_k
+        df, di = f32.to(self.device, non_blocking=True), i64.to(self.device, non_blocking=True)
+        temperature, top_p, min_p = df[0], df[1], df[2]
+        keys, top_k = di[1], di[2]
+        x = logits.index_select(0, di[0])  # [S, V], contiguous rows
+
+        any_top_p = any(p.top_p < 1.0 for p in ps)
+        if all(0 < p.top_k <= TOPK_PATH_MAX for p in ps) and max(p.top_k for p in ps) < V:
+            cand = torch.topk(x, max(p.top_k for p in ps), dim=-1, sorted=True).values
+        elif any_top_p or any(0 < p.top_k < V for p in ps):
+            cand = torch.sort(x, dim=-1, descending=True).values  # values only: exact
+        else:
+            cand = None
+        if cand is not None:
+            x0 = cand[:, 0].float().contiguous()  # a column view otherwise (stride C)
+            C = cand.shape[1]
+            valid = (top_k >= 1) & (top_k <= C)
+            kth = cand.gather(1, (top_k.clamp(1, C) - 1).unsqueeze(1)).squeeze(1).float()
+            thr = torch.where(valid, kth, float("-inf"))
+        else:
+            x0 = x.amax(dim=-1).float()
+            thr = torch.full_like(x0, float("-inf"))
+        # min-p: p_i / p_max >= min_p  <=>  x_i >= x_max + T ln(min_p); min_p = 0 gives -inf.
+        thr = torch.maximum(thr, x0 + temperature * torch.log(min_p))
+        return seeded_sample(x, cand if any_top_p else None, x0, temperature, thr, top_p, keys), di[0]
+
+    def _sample_unseeded(self, logits: torch.Tensor, params: list[SamplingParams]) -> torch.Tensor:
+        R = logits.shape[0]
         V = self.vocab_size
         sampling = [p for p in params if not p.greedy]
         k_max = max(p.top_k for p in sampling)

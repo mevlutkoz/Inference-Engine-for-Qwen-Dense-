@@ -133,7 +133,10 @@ class LLMEngine:
         sampled: list[int | None] = [None] * len(out.scheduled)
         if rows:
             sel = logits if len(rows) == len(out.scheduled) else logits[rows]
-            tokens = self.sampler(sel, [out.scheduled[i][0].params for i in rows])
+            reqs_s = [out.scheduled[i][0] for i in rows]
+            # Output index of the token being sampled: the seeded noise is keyed by it, and it is
+            # the same when a preempted request is recomputed.
+            tokens = self.sampler(sel, [r.params for r in reqs_s], [len(r.output_ids) for r in reqs_s])
             for i, t in zip(rows, tokens.tolist()):  # the per-step sync: the host needs the tokens
                 sampled[i] = t
             for j, i in enumerate(rows):

@@ -27,6 +27,11 @@ class SamplingParams:
     # Drop tokens whose probability is below min_p x (probability of the most likely token).
     # 0.0 = no min-p filter.
     min_p: float = 0.0
+    # Per-request seed. None: draws come from the engine's shared generator (reproducible only
+    # for the same batch). An int: the request's own random stream, keyed by (seed, output
+    # index), so the same seed gives the same tokens in any batch and after preemption
+    # (bit-identical in batch-invariant mode, where the logits are bit-identical too).
+    seed: int | None = None
     keep_logits: bool = False  # tests: keep each sampled step's logits (fp32, CPU)
 
     def __post_init__(self):
@@ -40,6 +45,8 @@ class SamplingParams:
             raise ValueError(f"top_p must be in (0, 1], got {self.top_p}")
         if not 0.0 <= self.min_p <= 1.0:
             raise ValueError(f"min_p must be in [0, 1], got {self.min_p}")
+        if self.seed is not None and not (isinstance(self.seed, int) and 0 <= self.seed < 2**64):
+            raise ValueError(f"seed must be an int in [0, 2^64), got {self.seed!r}")
 
     @property
     def greedy(self) -> bool:
