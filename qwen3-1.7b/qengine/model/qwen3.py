@@ -408,5 +408,8 @@ def build_model(
     model.tie_weights()
     model.model.rotary_emb = RotaryEmbedding(cfg.head_dim, cfg.rope_theta).to(device)
     report = load_weights(model, model_dir, cfg.tie_word_embeddings)
+    if engine is not None and engine.batch_invariant:
+        from qengine.model.layers.bi_linear import use_batch_invariant_gemms
+        use_batch_invariant_gemms(model)
     model.eval()
     return model, report

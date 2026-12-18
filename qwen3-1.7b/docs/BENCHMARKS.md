@@ -386,3 +386,40 @@ takes 0.9 s. The engine now sizes the KV pool after holding this back and after 
 worst step with the real runner: 1314 blocks (21k positions) at util 0.9, and a 2000-token
 prefill + 64 decodes peaks at 85.7% of the device. (Before: 1588 blocks sized without the
 runner's workspaces and graphs, which reached 91.9%, over the 90% limit.)
+
+### Sub-step 6: batch-invariant mode (`EngineConfig(batch_invariant=True)`)
+
+FlashInfer's batch-invariant GEMM and attention refuse sm_120 ("the limit is SM100 / SM103 /
+SM107"), so both are our own Triton kernels (`qengine/kernels/bi_matmul.py`, `bi_attention.py`).
+
+**GEMM tile choice** (`benchmarks/bi_matmul_bench.py`, all GEMMs of one forward, L2-cold
+weights, vs cuBLAS 9.87 / 10.03 / 10.28 / 189.2 ms at M = 1 / 16 / 64 / 2048):
+
+| config (BM, BN, BK, warps, stages) | M=1 | M=64 | M=2048 |
+|---|---|---|---|
+| (16, 64, 128, 4, 4) | 0.97x | 2.86x | 4.49x |
+| (32, 64, 64, 4, 4) | 0.99x | 1.55x | 2.36x |
+| **(64, 64, 64, 4, 3)**, used for M <= 64 | 1.01x | **0.99x** | 1.36x |
+| **(128, 128, 64, 8, 3)**, used for M > 64 | 1.54x | 1.46x | **1.00x** |
+
+All 11 configurations tried give bit-identical outputs (the K reduction is one chain of
+16-wide mma steps whatever the tile), so switching configuration with M keeps invariance
+(tested). A first version of this bench reused one weight copy and "beat" the bandwidth
+roofline at M=1: the weights sat in the 32 MiB L2.
+
+**End to end** (AC power; decode = graph-replayed steps; two interleaved rounds, they agree
+within 0.1 ms):
+
+| workload | default | batch-invariant | cost |
+|---|---|---|---|
+| decode B=1, context ~150 (`batch_decode_bench`) | 99.7 tok/s | 98.2 tok/s | -1.5% |
+| decode B=64, context ~150 | 4976 tok/s | 5036 tok/s | +1.2% |
+| decode B=1, context 1024 | 10.26 ms | 10.80 ms | +5% |
+| decode B=1, context 8192 | 12.53 ms | 15.79 ms | **+26%** |
+| decode B=4, context 4096 | 15.36 ms | 15.41 ms | 0% |
+| decode B=16, context 1024 | 15.76 ms | 15.63 ms | -1% |
+| prefill 2048 tokens | 174.0 ms | 183.0 ms | +5% |
+
+The cost is concentrated where expected: one long request, where our attention has only 8
+programs per layer (no split-KV) on 36 SMs. Accuracy (teacher-forced, 972 positions, mean error
+over the fp32 top-50): reference 0.2651, default runner 0.1901, batch-invariant **0.1804**.

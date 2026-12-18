@@ -24,6 +24,7 @@ from dataclasses import dataclass
 
 import torch
 
+from qengine.kernels.bi_attention import bi_paged_attention, build_programs, tokens_per_program
 from qengine.cache.paged_kv_cache import PagedKVCache, SequenceBlocks, page_table_arrays
 from qengine.model.layers.attention import _fi
 
@@ -46,16 +47,21 @@ class BatchAttention:
     Built by the runner once per step, shared by all 28 layers."""
 
     def __init__(self, cache: PagedKVCache, slot_mapping: torch.Tensor, num_decode: int,
-                 decode_wrapper, prefill_wrapper):
+                 decode_wrapper, prefill_wrapper, invariant: "InvariantAttention | None" = None):
         self.cache = cache
         self.slot_mapping = slot_mapping      # GPU int64 [T]
         self.num_decode = num_decode          # the first num_decode tokens are decode queries
         self.decode_wrapper = decode_wrapper  # planned for this step, or None
         self.prefill_wrapper = prefill_wrapper
+        self.invariant = invariant            # batch-invariant mode: one Triton kernel for all
 
     def attend(self, layer: int, q: torch.Tensor) -> torch.Tensor:
         out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
         kv = self.cache.paged(layer)
+        if self.invariant is not None:
+            a = self.invariant
+            return bi_paged_attention(q, kv[0], kv[1], a.positions, a.indptr, a.indices, a.programs,
+                                      a.tokens, a.scale, out=out)
         nd = self.num_decode
         # Both kernels write into their own slice of one output tensor (no concatenation copy).
         if nd:
@@ -63,6 +69,15 @@ class BatchAttention:
         if nd < q.shape[0]:
             self.prefill_wrapper.run(q[nd:], kv, out=out[nd:])
         return out
+
+
+class InvariantAttention:
+    """Inputs of the batch-invariant attention kernel for one step (sub-step 6): token
+    positions, each request's pages (CSR) and the program list, all on the GPU."""
+
+    def __init__(self, positions, indptr, indices, programs, tokens: int, scale: float):
+        self.positions, self.indptr, self.indices = positions, indptr, indices
+        self.programs, self.tokens, self.scale = programs, tokens, scale
 
 
 class _DecodeGraph:
@@ -83,10 +98,19 @@ class _DecodeGraph:
         self.indptr = torch.zeros(B + 1, dtype=torch.int32, device=dev)
         self.indices = torch.zeros(max_pages, dtype=torch.int32, device=dev)
         self.last = torch.zeros(B, dtype=torch.int32, device=dev)
-        self.wrapper = _fi().BatchDecodeWithPagedKVCacheWrapper(
-            runner._ws[0], "NHD", use_cuda_graph=True, use_tensor_cores=False,
-            paged_kv_indptr_buffer=self.indptr, paged_kv_indices_buffer=self.indices,
-            paged_kv_last_page_len_buffer=self.last)
+        self.wrapper = self.invariant = None
+        if runner.batch_invariant:
+            # Request i is program i (one token each); the page table is copied into
+            # indptr/indices before every replay.
+            tokens = tokens_per_program([1] * B, runner._group)
+            progs = torch.tensor(build_programs([1] * B, tokens), dtype=torch.int32, device=dev)
+            self.invariant = InvariantAttention(self.inputs[1], self.indptr, self.indices, progs,
+                                                tokens, runner.scale)
+        else:
+            self.wrapper = _fi().BatchDecodeWithPagedKVCacheWrapper(
+                runner._ws[0], "NHD", use_cuda_graph=True, use_tensor_cores=False,
+                paged_kv_indptr_buffer=self.indptr, paged_kv_indices_buffer=self.indices,
+                paged_kv_last_page_len_buffer=self.last)
         self.graph: torch.cuda.CUDAGraph | None = None
         self.logits: torch.Tensor | None = None
 
@@ -123,6 +147,8 @@ class ModelRunner:
         cfg = model.cfg
         self._heads = (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim)
         self.scale = cfg.head_dim ** -0.5
+        self._group = cfg.num_attention_heads // cfg.num_key_value_heads
+        self.batch_invariant = model.engine is not None and model.engine.batch_invariant
         if cuda_graph is None:
             cuda_graph = model.engine is not None and model.engine.cuda_graph
         self.cuda_graph = cuda_graph
@@ -141,12 +167,16 @@ class ModelRunner:
     def _plan_graph(self, g: _DecodeGraph, tables: list[list[int]], lens: list[int]) -> None:
         pad = g.B - len(tables)
         indptr, indices, last = page_table_arrays(tables + [[0]] * pad, lens + [1] * pad, self.cache.block_size)
+        if g.invariant is not None:  # stream-ordered copies into the buffers the graph reads
+            g.indptr.copy_(indptr.to(self.device, non_blocking=True))
+            g.indices[:indices.numel()].copy_(indices.to(self.device, non_blocking=True))
+            return
         Hq, Hkv, D = self._heads
         g.wrapper.plan(indptr, indices, last, Hq, Hkv, D, self.cache.block_size,
                        q_data_type=self.dtype, sm_scale=self.scale)
 
     def _graph_model_step(self, g: _DecodeGraph) -> torch.Tensor:
-        batch = BatchAttention(self.cache, g.inputs[2], g.B, g.wrapper, None)
+        batch = BatchAttention(self.cache, g.inputs[2], g.B, g.wrapper, None, g.invariant)
         return self.model(g.inputs[0], g.inputs[1], batch=batch)  # logits of all B rows
 
     @torch.no_grad()
@@ -244,6 +274,21 @@ class ModelRunner:
         Hq, Hkv, D = self._heads
         dec = [reqs[i] for i in order[:num_decode]]
         pre = [reqs[i] for i in order[num_decode:]]
+        if self.batch_invariant:
+            # One kernel for decodes and prefills: no FlashInfer plan. Requests in `order`, so
+            # each request's tokens are consecutive in the flat batch, as build_programs expects.
+            ordered = dec + pre
+            q_lens = [len(r.tokens) for r in ordered]
+            indptr, indices, _ = page_table_arrays(
+                [r.seq.block_ids() for r in ordered], [r.start + len(r.tokens) for r in ordered], bs)
+            tokens = tokens_per_program(q_lens, self._group)
+            progs = torch.tensor(build_programs(q_lens, tokens), dtype=torch.int32)
+            inv = InvariantAttention(positions, indptr.to(self.device, non_blocking=True),
+                                     indices.to(self.device, non_blocking=True),
+                                     progs.to(self.device, non_blocking=True), tokens, self.scale)
+            batch = BatchAttention(self.cache, slot_mapping, num_decode, None, None, inv)
+            logits = self.model(input_ids, positions, batch=batch, logits_indices=logits_idx)
+            return self._reorder(logits, order, R, all_logits)
         if dec:
             indptr, indices, lastlen = page_table_arrays(
                 [r.seq.block_ids() for r in dec], [r.start + 1 for r in dec], bs)
@@ -260,6 +305,9 @@ class ModelRunner:
         batch = BatchAttention(self.cache, slot_mapping, num_decode,
                                self.decode_wrapper if dec else None, self.prefill_wrapper if pre else None)
         logits = self.model(input_ids, positions, batch=batch, logits_indices=logits_idx)
+        return self._reorder(logits, order, R, all_logits)
+
+    def _reorder(self, logits, order, R, all_logits):
         # Rows are in `order`; put them back in the caller's order.
         if all_logits or order == list(range(R)):
             return logits

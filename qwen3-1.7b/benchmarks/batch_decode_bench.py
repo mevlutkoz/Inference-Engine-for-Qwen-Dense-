@@ -39,12 +39,13 @@ def main():
     ap.add_argument("--batch-sizes", default="1,4,16,64")
     ap.add_argument("--new-tokens", type=int, default=128)
     ap.add_argument("--eager", action="store_true", help="no CUDA graphs (A/B)")
+    ap.add_argument("--batch-invariant", action="store_true", help="EngineConfig(batch_invariant=True)")
     args = ap.parse_args()
     model_dir = ROOT / "models/Qwen3-1.7B"
     tok = Qwen3Tokenizer(model_dir)
     prompt = tok.encode_chat([{"role": "user", "content": "Türkiye'nin başkenti neresidir? Kısaca açıkla."}],
                              enable_thinking=False)
-    model, _ = build_model(model_dir, "cuda", torch.bfloat16, engine=EngineConfig())
+    model, _ = build_model(model_dir, "cuda", torch.bfloat16, engine=EngineConfig(batch_invariant=args.batch_invariant))
     sizes = [int(x) for x in args.batch_sizes.split(",")]
     per_seq_blocks = -(-(len(prompt) + args.new_tokens + 1) // 16)
     cache = PagedKVCache(model.cfg, max(sizes) * per_seq_blocks + 1, "cuda", torch.bfloat16)

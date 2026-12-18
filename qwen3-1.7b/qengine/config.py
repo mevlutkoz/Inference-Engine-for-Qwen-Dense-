@@ -123,6 +123,13 @@ class EngineConfig:
     # then runs FlashInfer's paged decode wrapper over the same cache. False = eager decode
     # with single_decode_with_kv_cache (the sub-step 5 engine).
     cuda_graph: bool = True
+    # Phase 3, sub-step 6: batch-invariant mode (opt-in). Every GEMM runs our Triton kernel with
+    # a fixed K reduction order (qengine/kernels/bi_matmul.py) and the ModelRunner's attention
+    # runs our Triton paged kernel with a fixed key order (qengine/kernels/bi_attention.py), so
+    # a request's logits are bit-identical whatever else is in the batch, however its prompt is
+    # chunked, and whether a token is computed in a prefill or a decode step. Applies to the
+    # paged ModelRunner / LLMEngine path (the phase 2 single-request path keeps FlashInfer).
+    batch_invariant: bool = False
 
     def __post_init__(self):
         if self.attention_backend not in ("flashinfer", "torch"):

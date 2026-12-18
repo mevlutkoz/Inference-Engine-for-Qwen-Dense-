@@ -249,3 +249,24 @@ growth of reserved memory and takes "in use" from the driver; (2) the engine pro
 real ModelRunner (its workspaces count) and holds back the measured graph memory (304 MiB). The
 result is conservative (85.7% peak at util 0.9); tightening it is left open. The phase 2
 contiguous path stays: phase 2 tests and the profiler still use it.
+
+**2026-12-18, sub-step 6: FlashInfer's batch-invariant mode does not run on this GPU.**
+Measured: `mm_bf16(..., batch_invariant=True)` and the attention wrappers with
+`batch_invariant=True` raise `BatchInvariantUnsupportedError` ("the limit is SM100 / SM103 /
+SM107"); the plan had assumed sm_120 support without checking it. Options shown to the user:
+(A) our own Triton GEMM and Triton paged attention, both with a fixed reduction order;
+(B) FlashInfer's regular kernels with a fixed KV split (decode batch-invariant, but prefill
+tiling depends on query lengths, so not chunking- or prefill/decode-invariant); (C) skip the
+sub-step. **The user chose A.** With one attention kernel for prefill and decode, a token's
+result also stops depending on whether it is computed in a prefill chunk or a decode step, so
+the "aligned prefill chunks" item is no longer needed.
+
+**2026-12-18, sub-step 6 done (option A).** Triton GEMM with one K reduction chain; two tile
+configurations (M <= 64 and M > 64) because all tile shapes compute the same bits (measured on 11
+configurations, tested on the two used); a split-K mutant is caught. Triton paged attention:
+fixed 64-key chunks from position 0, one kernel for prefill and decode, used in the eager and
+graph paths. Tests: every request bit-identical (tokens and logits) to running alone with
+staggered arrivals, preemption, prefix-cache hits, and teacher-forced prefill = chunked = one
+token per step; accuracy better than the reference. Cost: 0-5% except one long request
+(+26% at 8192 context, no split-KV). A fixed-position split-KV (chunk boundaries at absolute
+positions, merged in a fixed order) would remove that and stay invariant; left open.
