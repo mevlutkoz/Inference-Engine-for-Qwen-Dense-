@@ -306,3 +306,65 @@ of 64 x 151,936 values is a different story, which is why sort-free kernels matt
     - k20/p0.95 + penalties: 1229 µs vs 243 µs without penalties, mostly because torch.topk on
       fp32 costs 632 µs vs ~230 µs on bf16.
     - Open: fp32 top-k after penalties.
+
+## 9. Progress and handoff (2026-12-18)
+
+### Done (one commit each)
+
+| Sub-step | Commit | What |
+|---|---|---|
+| plan | 21a27cb | this plan, approved; xgrammar 0.2.9 approved (not installed yet) |
+| 1 | 87022e3 | `qengine/sampling/` (SamplingParams, Sampler): greedy fast path, top-k path, full-vocab FlashInfer path; `qengine/__init__` sets the venv CUDA env; `nvidia-curand==10.4.2.66` (approved) |
+| 2 | cc950af | seeded sampling: `qengine/kernels/seeded_sampling.py` (Philox keyed by (seed, output index), 64-bit noise, logit thresholds that keep ties) |
+| 3 | 7383c2f | penalties and min_tokens: `qengine/kernels/penalties.py`, slot pool in the Sampler, bit-identical to HF |
+
+Full suite: 354 passed. Speed unchanged: bs=1 99.7 tok/s, bs=64 4974 tok/s (greedy).
+
+### Next: sub-step 4, logprobs
+
+- Raw logprobs, as in vLLM V1: log_softmax of the logits before penalties and temperature.
+- For each sampled token: its logprob and its rank, plus the top-N alternatives (N <= 20).
+- Copied in the same host sync as the tokens; rows that do not ask pay nothing.
+- Tests: equal to fp32 `log_softmax` within 1e-5 (the criterion fixed in section 6); the
+  greedy token has rank 1; mixed batches.
+- Then:
+  - sub-step 5: DecodeStream and stop strings;
+  - sub-step 6: XGrammar (install it with `uv pip install --python .venv/bin/python
+    xgrammar==0.2.9`, then pin it in pyproject and the lock);
+  - sub-step 7: benchmarks and docs.
+
+### Sampler API and data flow now
+
+- `Sampler.__call__(logits, params, steps, requests)`, where
+  - `steps` = output index per row;
+  - `requests` = objects with request_id, prompt_len, token_ids and eos_token_ids.
+- `LLMEngine.step`:
+  - samples only the rows that reach their last token;
+  - passes `reqs_s`;
+  - calls `sampler.release(request_id)` for finished requests.
+- Order: penalties and min_tokens (fp32 copy) -> greedy argmax / seeded race / top-k path /
+  full path.
+
+### Open items (measured, to revisit in sub-step 7)
+
+- **Full-vocab unseeded path** (no top-k): 1.16 ms of kernel time at R=64. FlashInfer runs a
+  radix top-k mask even for k = V.
+- **Seeded race at R=1:** 105-200 µs, because one program walks the whole row. Splitting rows
+  into fixed-size chunks would keep batch invariance.
+- **Seeded top-p without top-k:** a full sort, 3.3 ms at R=64.
+- **Penalties + top-k at R=64:** 1.23 ms, because torch.topk on fp32 costs 632 µs.
+- **End-to-end sampling overhead in the engine:** not measured yet. The sampler's CPU launches
+  overlap the graph-replayed forward; criterion: <= 3% at bs=1 and <= 5% at B=64 with top-k/
+  top-p.
+
+### Practical notes
+
+- **Import order.** `import qengine` (any module) before anything that imports flashinfer.
+  Scratch scripts that import flashinfer directly would cache /usr/local/cuda (13.3); a
+  regression test guards qengine itself.
+- **JIT cache.** FlashInfer's cache is `~/.cache/flashinfer/0.7.7/120f/cached_ops`. Every
+  `build.ninja` must say `cuda_home = .../.venv/cuda-13.2`.
+- **Mutant checks.** Copy the file to the scratchpad, mutate it, run the tests, copy it back,
+  and `cmp` it. This was done for every sub-step.
+- **Penalty exactness.** The reciprocal of rep comes from the host in double, and the kernel
+  runs with `enable_fp_fusion=False`.
