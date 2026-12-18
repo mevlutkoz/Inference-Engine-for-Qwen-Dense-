@@ -1,0 +1,110 @@
+{
+ "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+ "results": [
+  {
+   "rows": 1,
+   "mode": "greedy (argmax)",
+   "us": 16.6
+  },
+  {
+   "rows": 1,
+   "mode": "T=1.0 (full: probs)",
+   "us": 111.6
+  },
+  {
+   "rows": 1,
+   "mode": "T=1.0 p=0.9 (full: fused)",
+   "us": 137.7
+  },
+  {
+   "rows": 1,
+   "mode": "T=1.0 min_p=0.05 (full: probs)",
+   "us": 143.7
+  },
+  {
+   "rows": 1,
+   "mode": "T=0.6 k=20 p=0.95 (top-k path)",
+   "us": 200.7
+  },
+  {
+   "rows": 1,
+   "mode": "T=0.7 k=20 p=0.8 (top-k path)",
+   "us": 200.7
+  },
+  {
+   "rows": 1,
+   "mode": "T=0.6 k=20 p=0.95 sort-based torch",
+   "us": 169.8
+  },
+  {
+   "rows": 16,
+   "mode": "greedy (argmax)",
+   "us": 30.9
+  },
+  {
+   "rows": 16,
+   "mode": "T=1.0 (full: probs)",
+   "us": 226.8
+  },
+  {
+   "rows": 16,
+   "mode": "T=1.0 p=0.9 (full: fused)",
+   "us": 269.5
+  },
+  {
+   "rows": 16,
+   "mode": "T=1.0 min_p=0.05 (full: probs)",
+   "us": 304.0
+  },
+  {
+   "rows": 16,
+   "mode": "T=0.6 k=20 p=0.95 (top-k path)",
+   "us": 281.4
+  },
+  {
+   "rows": 16,
+   "mode": "T=0.7 k=20 p=0.8 (top-k path)",
+   "us": 280.2
+  },
+  {
+   "rows": 16,
+   "mode": "T=0.6 k=20 p=0.95 sort-based torch",
+   "us": 1335.7
+  },
+  {
+   "rows": 64,
+   "mode": "greedy (argmax)",
+   "us": 46.3
+  },
+  {
+   "rows": 64,
+   "mode": "T=1.0 (full: probs)",
+   "us": 1164.8
+  },
+  {
+   "rows": 64,
+   "mode": "T=1.0 p=0.9 (full: fused)",
+   "us": 1487.7
+  },
+  {
+   "rows": 64,
+   "mode": "T=1.0 min_p=0.05 (full: probs)",
+   "us": 1763.2
+  },
+  {
+   "rows": 64,
+   "mode": "T=0.6 k=20 p=0.95 (top-k path)",
+   "us": 653.0
+  },
+  {
+   "rows": 64,
+   "mode": "T=0.7 k=20 p=0.8 (top-k path)",
+   "us": 652.4
+  },
+  {
+   "rows": 64,
+   "mode": "T=0.6 k=20 p=0.95 sort-based torch",
+   "us": 7274.1
+  }
+ ]
+}

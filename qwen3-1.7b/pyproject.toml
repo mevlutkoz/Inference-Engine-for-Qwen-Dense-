@@ -21,6 +21,9 @@ dependencies = [
     "nvidia-cuda-nvcc==13.2.86",
     "nvidia-nvvm==13.2.86",
     "nvidia-cuda-crt==13.2.86",
+    # cuRAND headers for FlashInfer's sampling kernels (Philox RNG on the GPU). Torch does not
+    # bring them; 10.4.2.x is the cuRAND line of CUDA 13.2 (13.3 ships 10.4.3). Phase 4.
+    "nvidia-curand==10.4.2.66",
     # Correctness reference (phase 1+) and HF baseline (phase 0). Brings
     # huggingface-hub (the `hf` download CLI), tokenizers and safetensors.
     "transformers==5.27.0",

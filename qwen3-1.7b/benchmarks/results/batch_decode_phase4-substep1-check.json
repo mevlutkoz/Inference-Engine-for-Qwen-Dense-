@@ -1,0 +1,24 @@
+{
+ "label": "phase4-substep1-check",
+ "prompt_tokens": 29,
+ "new_tokens": 128,
+ "peak_vram_gib": 4.716497421264648,
+ "rows": [
+  {
+   "batch": 1,
+   "step_ms": 10.032884117208596,
+   "tok_s": 99.67223664875993,
+   "ceiling_tok_s": 107.24381631969307,
+   "pct_of_ceiling": 0.9293984498988519,
+   "prefill_ms": 10.886548989219591
+  },
+  {
+   "batch": 64,
+   "step_ms": 12.866370906294833,
+   "tok_s": 4974.207604157299,
+   "ceiling_tok_s": 5745.200694621379,
+   "pct_of_ceiling": 0.865802235388247,
+   "prefill_ms": 146.96663900394924
+  }
+ ]
+}

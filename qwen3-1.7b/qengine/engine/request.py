@@ -17,26 +17,18 @@ from __future__ import annotations
 
 import enum
 import itertools
-from dataclasses import dataclass
 
 import torch
 
 from qengine.cache.block_pool import hash_block
 from qengine.cache.paged_kv_cache import SequenceBlocks
+from qengine.sampling.params import SamplingParams  # noqa: F401  (re-exported: engine API)
 
 
 class RequestStatus(enum.Enum):
     WAITING = "waiting"    # not admitted yet, or preempted (holds no blocks)
     RUNNING = "running"    # holds blocks, scheduled every step
     FINISHED = "finished"  # blocks returned
-
-
-@dataclass
-class SamplingParams:
-    """Greedy only in phase 3; phase 4 adds temperature, top-k/p, penalties, stop strings."""
-    max_new_tokens: int = 128
-    ignore_eos: bool = False
-    keep_logits: bool = False  # tests: keep each sampled step's logits (fp32, CPU)
 
 
 _ids = itertools.count()

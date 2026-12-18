@@ -206,3 +206,44 @@ of 64 x 151,936 values is a different story, which is why sort-free kernels matt
 ## 8. Change log
 
 - 2026-12-18: plan approved ("SOTA yaklaşım buysa devam et"); xgrammar 0.2.9 approved.
+- 2026-12-18, sub-step 1 (decisions taken under the delegated "most correct / SOTA" rule):
+  - **Noise-based draws are not used for unfiltered rows.**
+    - Measured: torch's fp32 `exponential_()` never goes below 2^-24 = 5.96e-8 over 1e8
+      draws.
+    - So argmax(p / Exp(1)) (vLLM's `random_sample`), Gumbel-max and FlashInfer's
+      `sampling_from_logits` under-sample tokens with p < ~6e-8 x p_max. On the
+      temperature-0.7 test row: 36-42 tail draws vs 148.4 expected; chi-square p = 1.7e-5.
+    - Rows without top-k/top-p now take softmax + FlashInfer inverse-CDF sampling over the
+      probabilities: 170 tail draws, p = 0.011.
+    - Sub-step 2's seeded race kernel must therefore build its Exp(1) noise from more than 24
+      random bits.
+  - **Top-k path added.**
+    - When every sampling row has 1 <= top_k <= 1024, one `torch.topk` picks the candidates.
+      Temperature, min-p, top-p and the draw then run on [R, k_max].
+    - This is exact: min-p is a ratio to the max, and top-p is applied after top-k.
+    - Kernel time per step at R = 64: 244 µs vs 1157 µs on the full-vocab path; the sort-based
+      torch reference takes 7.3 ms wall-clock.
+    - Qwen3's recommended settings (k = 20) always take this path.
+  - **Open:** the full-vocab path costs 1.16 ms of kernel time at R = 64 (9% of a decode
+    step).
+    - FlashInfer's fused kernel runs a radix top-k mask even for k = V, and the fp32
+      copy + divide add more.
+    - To be revisited with sub-step 2's single-pass Triton kernel and measured end to end in
+      sub-step 7.
+- 2026-12-18, sub-step 1, toolchain incident:
+  - **What happened.**
+    - `qengine/sampling/sampler.py` imported flashinfer before `qengine.cuda_env` had set
+      CUDA_HOME, so FlashInfer cached `/usr/local/cuda` (13.3).
+    - Its `topk` and `sampling` modules were built with 13.3.
+    - In the full test run, the four attention modules were silently rebuilt with 13.3 as well.
+  - **Fix.**
+    - `qengine/__init__.py` now imports `cuda_env`, plus a regression test that runs in a fresh
+      interpreter; a mutant check showed it fails without the import.
+    - The six wrongly built cache entries were deleted and rebuilt with the venv toolkit.
+  - **The rebuild exposed a missing piece.**
+    - FlashInfer's sampling kernels need cuRAND headers, which the pip CUDA 13.2 toolkit
+      lacked.
+    - The user approved option A: `nvidia-curand==10.4.2.66` (the CUDA 13.2 cuRAND line). It
+      was the only package added.
+  - **After the fix.** 329 tests pass. Speed is unchanged: bs=1 99.7 tok/s and bs=64
+    4974 tok/s, vs 99.7 and 4976 in phase 3.

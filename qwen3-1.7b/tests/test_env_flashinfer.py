@@ -30,6 +30,27 @@ def test_flashinfer_uses_venv_cuda_13_2():
     assert str(get_cuda_version()) == "13.2"
 
 
+@pytest.mark.parametrize("module", ["qengine.sampling", "qengine.engine.llm_engine"])
+def test_any_qengine_import_sets_venv_cuda_first(module):
+    """Regression (phase 4): qengine/sampling/sampler.py imported flashinfer at module level
+    before CUDA_HOME was set, FlashInfer cached /usr/local/cuda (13.3) and rebuilt six JIT
+    modules with it. Now qengine/__init__.py sets the environment, so importing any qengine
+    module first must leave FlashInfer pointed at the venv toolkit. Fresh interpreter: this
+    test process has set CUDA_HOME already."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = (f"import {module}\n"
+            "from flashinfer.jit.cpp_ext import get_cuda_path\n"
+            "print(get_cuda_path())")
+    env = {k: v for k, v in os.environ.items() if k != "CUDA_HOME"}
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True,
+                         cwd=Path(__file__).resolve().parents[1])
+    assert ".venv" in out.stdout.strip().splitlines()[-1], out.stdout
+
+
 @pytest.mark.parametrize("kv_len", [1, 37, 1024, 4096])
 def test_single_decode_matches_reference(kv_len):
     torch.manual_seed(0)

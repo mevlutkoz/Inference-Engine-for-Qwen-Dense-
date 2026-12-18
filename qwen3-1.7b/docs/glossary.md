@@ -120,3 +120,12 @@ Every term is added the first time it is used. Turkish explanations are for the 
 | p50 / p99 | The median and the 99th percentile: 99% of the values are at or below p99, so it shows the slow tail. | Medyan ve en yavaş %1'in sınırı (kuyruk gecikmesi). | 3 |
 | Closed-loop load | A benchmark where a fixed number of clients each send a new request as soon as the previous one is answered, so the concurrency stays constant. | Sabit sayıda kullanıcının sürekli istek gönderdiği yük testi. | 3 |
 | Concurrency | The number of requests in flight at the same time. | Aynı anda işlenen istek sayısı. | 3 |
+| Sampler | The component that turns the logits of a step into the next token, following each request's sampling parameters. | Logit'lerden bir sonraki token'ı seçen bileşen. | 4 |
+| Temperature | Logits are divided by T before softmax: T < 1 sharpens the distribution, T > 1 flattens it, T = 0 means greedy. | Olasılıkları sivrilten (T<1) ya da düzleştiren (T>1) bölen. | 4 |
+| Top-k | Keep only the k most likely tokens and renormalize. | Yalnızca en olası k token arasından seçmek. | 4 |
+| Top-p (nucleus sampling) | Keep the smallest set of most likely tokens whose probability adds up to at least p. | Olasılıkları toplamı p'ye ulaşan en küçük token kümesinden seçmek. | 4 |
+| Min-p | Drop tokens whose probability is below min_p times the probability of the most likely token. | En olası token'ın olasılığının min_p katından düşük olanları atmak. | 4 |
+| Sort-free sampling | Top-k/top-p sampling without sorting the vocabulary: draw a candidate, check it against a pivot with one reduction, redraw if it is outside the kept set (FlashInfer). | Sözlüğü sıralamadan top-k/top-p ile seçim; aday çekip eşikle kontrol etmek. | 4 |
+| Inverse-CDF sampling | Draw u uniform in [0, 1) and pick the first token whose cumulative probability exceeds u. | Kümülatif olasılığı u'yu geçen ilk token'ı seçmek. | 4 |
+| Gumbel-max / exponential race | Sampling as an argmax: token = argmax(p_i / E_i) with E_i ~ Exp(1) (equivalently log p_i + Gumbel noise); needs high-resolution noise to reach very unlikely tokens. | Her token'a rastgele gürültü ekleyip en büyüğünü seçerek örnekleme. | 4 |
+| Chi-square test | A statistical test of whether observed counts fit expected probabilities; the p-value is the chance of a deviation at least this large if the fit is correct. | Gözlenen sayıların beklenen olasılıklara uyup uymadığını ölçen test. | 4 |

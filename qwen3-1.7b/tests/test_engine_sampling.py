@@ -1,0 +1,76 @@
+"""The sampler inside the engine loop (phase 4, sub-step 1).
+
+Runs Qwen3-0.6B in batch-invariant mode, where a request's logits are bit-identical whatever
+else is in the batch (phase 3). So any difference below comes from the sampler and not from
+batch numerics:
+  * greedy requests that share every step with sampling requests produce exactly the tokens
+    they produce alone (the sampler's greedy rows are untouched by their neighbours);
+  * the same torch seed and the same batch give the same sampled outputs;
+  * sampling requests really sample (their output differs from greedy) and stay in the vocab.
+"""
+
+import gc
+
+import pytest
+import torch
+
+from qengine.config import EngineConfig
+from qengine.engine.llm_engine import LLMEngine
+from qengine.model.qwen3 import build_model
+from qengine.sampling import SamplingParams
+from qengine.tokenizer import Qwen3Tokenizer
+from test_engine import _prompts
+
+M06 = "models/Qwen3-0.6B"
+NEW = 32
+GREEDY = ["chat_short", "math", "haiku", "one_token"]
+SAMPLED = ["rope", "list", "chat_thinking", "long_doc"]
+HOT = SamplingParams(max_new_tokens=NEW, ignore_eos=True, temperature=1.0, top_p=0.9)
+COLD = SamplingParams(max_new_tokens=NEW, ignore_eos=True)
+
+
+@pytest.fixture(scope="module")
+def setup():
+    tok = Qwen3Tokenizer(M06)
+    model, _ = build_model(M06, "cuda", torch.bfloat16, engine=EngineConfig(batch_invariant=True))
+    # Token budget 256: the long prompt is prefilled in chunks next to decoding requests, so
+    # steps mix rows that sample with rows that do not (mid-prompt chunks).
+    eng = LLMEngine(model, tok.eos_token_ids, num_blocks=300, max_batched_tokens=256,
+                    enable_prefix_caching=False)
+    yield tok, eng, _prompts(tok)
+    del eng, model
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def _mixed_run(eng, prompts, seed):
+    torch.manual_seed(seed)
+    names = GREEDY + SAMPLED
+    reqs = eng.generate([prompts[n] for n in names], [COLD] * len(GREEDY) + [HOT] * len(SAMPLED))
+    return {n: r.output_ids for n, r in zip(names, reqs)}
+
+
+def test_greedy_rows_unaffected_by_sampling_neighbours(setup):
+    tok, eng, prompts = setup
+    alone = {n: eng.generate([prompts[n]], COLD)[0].output_ids for n in GREEDY}
+    mixed = _mixed_run(eng, prompts, seed=0)
+    for n in GREEDY:
+        assert mixed[n] == alone[n], n
+
+
+def test_same_seed_same_batch_same_samples(setup):
+    tok, eng, prompts = setup
+    a, b, c = (_mixed_run(eng, prompts, s) for s in (11, 11, 12))
+    assert a == b
+    assert any(a[n] != c[n] for n in SAMPLED)  # another seed really changes the samples
+
+
+def test_sampled_requests_sample(setup):
+    tok, eng, prompts = setup
+    greedy = {n: eng.generate([prompts[n]], COLD)[0].output_ids for n in SAMPLED}
+    mixed = _mixed_run(eng, prompts, seed=3)
+    vocab = eng.sampler.vocab_size
+    for n in SAMPLED:
+        assert len(mixed[n]) == NEW and all(0 <= t < vocab for t in mixed[n])
+    assert any(mixed[n] != greedy[n] for n in SAMPLED)
+    print("\n" + tok.decode(mixed["rope"]))

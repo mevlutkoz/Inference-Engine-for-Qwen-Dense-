@@ -3,7 +3,7 @@
     add_request()  -> waiting queue
     step():  scheduler.schedule()  -> which requests, how many new tokens each
              runner.forward()      -> one forward pass over all of them (paged KV cache)
-             argmax                -> greedy token per request (phase 4: real sampling)
+             sampler               -> one token per request that reached its end (phase 4)
              scheduler.update()    -> advance, finish, free blocks
 
 Requests can be added between any two steps (continuous batching): a new request joins the
@@ -18,6 +18,7 @@ from qengine.cache.paged_kv_cache import PagedKVCache
 from qengine.engine.model_runner import ModelRunner, StepRequest
 from qengine.engine.request import Request, SamplingParams
 from qengine.engine.scheduler import Scheduler
+from qengine.sampling.sampler import Sampler
 
 
 class LLMEngine:
@@ -50,6 +51,7 @@ class LLMEngine:
         self.scheduler = Scheduler(self.cache.pool, max_batched_tokens, max_num_seqs, self.runner.max_model_len,
                                    enable_prefix_caching)
         self.eos_token_ids = frozenset(eos_token_ids)
+        self.sampler = Sampler(model.cfg.vocab_size, dev, max_num_seqs)
         self.num_steps = 0
 
     def _profile(self, model, T: int, reserve: int, utilization: float) -> dict:
@@ -125,10 +127,19 @@ class LLMEngine:
         reqs = [StepRequest(r.seq, r.token_ids[r.num_computed:r.num_computed + n], r.num_computed)
                 for r, n in out.scheduled]
         logits = self.runner.forward(reqs)
-        sampled = logits.argmax(dim=-1).tolist()  # the per-step sync: the host needs the tokens
-        for row, (r, n) in enumerate(out.scheduled):
-            if r.params.keep_logits and r.num_computed + n == r.num_tokens:
-                r.step_logits.append(logits[row].float().cpu())
+        # Only rows whose request reaches its last token produce a token; a chunk in the middle
+        # of a prompt does not, and must not consume randomness or sampler work.
+        rows = [i for i, (r, n) in enumerate(out.scheduled) if r.num_computed + n == r.num_tokens]
+        sampled: list[int | None] = [None] * len(out.scheduled)
+        if rows:
+            sel = logits if len(rows) == len(out.scheduled) else logits[rows]
+            tokens = self.sampler(sel, [out.scheduled[i][0].params for i in rows])
+            for i, t in zip(rows, tokens.tolist()):  # the per-step sync: the host needs the tokens
+                sampled[i] = t
+            for j, i in enumerate(rows):
+                r = out.scheduled[i][0]
+                if r.params.keep_logits:
+                    r.step_logits.append(sel[j].float().cpu())
         self.num_steps += 1
         self.last_step_tokens = [n for _, n in out.scheduled]  # for benchmarks: what this step ran
         return self.scheduler.update(out, sampled)
