@@ -130,6 +130,7 @@ class LLMEngine:
             if r.params.keep_logits and r.num_computed + n == r.num_tokens:
                 r.step_logits.append(logits[row].float().cpu())
         self.num_steps += 1
+        self.last_step_tokens = [n for _, n in out.scheduled]  # for benchmarks: what this step ran
         return self.scheduler.update(out, sampled)
 
     def generate(self, prompts: list[list[int]], params: SamplingParams | list[SamplingParams] | None = None

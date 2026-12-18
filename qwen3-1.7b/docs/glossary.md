@@ -113,7 +113,10 @@ Every term is added the first time it is used. Turkish explanations are for the 
 | Radix tree | A prefix tree whose edges hold token runs; SGLang's alternative way to find shared prefixes token by token. | Token dizileri üzerinde prefix ağacı (SGLang). | 3 |
 | Graph bucket / padding | Graphs are captured for a fixed list of batch sizes; a batch of R requests replays the smallest captured size >= R, filling the extra rows with dummy requests. | Yakalanmış en yakın büyük batch boyutuna dolgu satırlarıyla tamamlamak. | 3 |
 | Graph memory pool | A private allocator pool shared by several CUDA graphs captured one after another, so smaller graphs reuse the memory of the largest. | Graph'ların ortak kullandığı özel bellek havuzu. | 3 |
-| Batch invariance | A request's results are bit-identical whatever other requests share its batch (and, here, however its prompt is chunked). | Sonucun batch'teki diğer isteklerden bit bit bağımsız olması. | 3 |
 | Split-K | Cutting a GEMM's K dimension into pieces computed by different blocks and summed at the end; faster for small M, but changes the summation order. | K boyutunu parçalayıp sonradan toplamak; toplama sırasını değiştirir. | 3 |
 | Reduction order | The order in which numbers are summed; in floating point, a different order can round to a different result. | Toplama sırası; float'ta farklı sıra farklı yuvarlama demek. | 3 |
 | Split-KV | Splitting one query's keys into parts processed in parallel and merged; speeds up long-context decode, but the split depends on the batch. | Uzun bağlamda anahtarları bölüp paralel işlemek. | 3 |
+| ITL (inter-token latency) | Time between two consecutive output tokens of one request, as the user sees streaming. | Bir isteğin art arda iki token'ı arasındaki süre. | 3 |
+| p50 / p99 | The median and the 99th percentile: 99% of the values are at or below p99, so it shows the slow tail. | Medyan ve en yavaş %1'in sınırı (kuyruk gecikmesi). | 3 |
+| Closed-loop load | A benchmark where a fixed number of clients each send a new request as soon as the previous one is answered, so the concurrency stays constant. | Sabit sayıda kullanıcının sürekli istek gönderdiği yük testi. | 3 |
+| Concurrency | The number of requests in flight at the same time. | Aynı anda işlenen istek sayısı. | 3 |

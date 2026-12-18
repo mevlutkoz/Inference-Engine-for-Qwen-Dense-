@@ -9,4 +9,4 @@ Hardware: NVIDIA RTX 5070 Laptop (Blackwell, sm_120, 8 GB VRAM), Ubuntu Linux.
 
 | Engine | Model | Attention | Status |
 |---|---|---|---|
-| [qwen3-1.7b](qwen3-1.7b/) | Qwen3-1.7B (dev: Qwen3-0.6B) | Softmax attention with GQA | Phase 2 done: bs=1 decode 100.6 tok/s = 93.8% of the 107.3 tok/s bandwidth ceiling (HF eager 69.3, HF + torch.compile 91.9); KV cache, fused weights, FlashInfer attention, own Triton kernels, CUDA graph decode. Demo: `uv run python scripts/demo_phase2.py` |
+| [qwen3-1.7b](qwen3-1.7b/) | Qwen3-1.7B (dev: Qwen3-0.6B) | Softmax attention with GQA | Phase 3 done: paged KV cache, continuous batching with chunked prefill and preemption, prefix caching (TTFT 7.2x lower), decode CUDA graphs for batches; 64 concurrent requests 1782 tok/s = 18.3x one request, decode steps at 89-94% of the bandwidth ceiling; opt-in bit-exact batch-invariant mode (own Triton GEMM + attention). Phase 2: bs=1 100.6 tok/s = 93.8% of ceiling. Demo: `uv run python scripts/demo_phase3.py` |

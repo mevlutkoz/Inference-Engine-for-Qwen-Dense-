@@ -423,3 +423,91 @@ within 0.1 ms):
 The cost is concentrated where expected: one long request, where our attention has only 8
 programs per layer (no split-KV) on 36 SMs. Accuracy (teacher-forced, 972 positions, mean error
 over the fp32 top-50): reference 0.2651, default runner 0.1901, batch-invariant **0.1804**.
+
+### Sub-step 7: serving at a fixed concurrency (`benchmarks/serving_bench.py`)
+
+Closed loop: C requests always in flight, a finished one is replaced at once. Prompts: chat
+messages of 64-512 tokens cut from the repo's CLAUDE.md files (fixed seeds), 128 output
+tokens (ignore_eos). Full engine: profiled KV pool, token budget 2048, chunked prefill, prefix
+caching, decode CUDA graphs. 4*C requests per run (at least 8), 1 warmup + 5 runs, AC power.
+TTFT includes queueing; ITL = gaps between a request's consecutive tokens; p50/p99 over all
+requests/gaps of the 5 runs. "% of ceiling" = throughput / decode-only bandwidth ceiling at
+batch C (counts prefill time against us). "decode step %" = the decode-only steps' median
+duration vs their own bandwidth ceiling (weights + C contexts of KV per step).
+
+**Default mode** (KV pool 1313 blocks = 21,008 positions):
+
+| C | requests | tok/s | vs C=1 | % of ceiling | TTFT p50 / p99 (ms) | ITL p50 / p99 (ms) | time in prefill steps | decode step % | prefill / decode tokens per run | preemptions | peak |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 8 | 97.4 | 1.0x | 91.7% | 31.6 / 45.7 | 10.12 / 10.33 | 2% | 93.0% | 2,686 / 1,016 | 0 | 5.91 GiB |
+| 4 | 16 | 354.9 | 3.6x | 86.1% | 91.5 / 138.2 | 10.63 / 10.89 | 6% | 91.3% | 4,358 / 2,032 | 0 | 5.96 GiB |
+| 16 | 64 | 1041.9 | 10.7x | 71.6% | 160.0 / 395.8 | 12.36 / 108.31 | 21% | 89.1% | 19,499 / 8,128 | 0 | 5.97 GiB |
+| 64 | 256 | **1782.1** | **18.3x** | 45.8% | 683.5 / 3056.1 | 17.64 / 177.52 | 47% | 93.6% | 95,010 / 32,448 | 383 | 5.97 GiB |
+
+**Batch-invariant mode** (KV pool 1449 blocks: its graphs hold 154 MiB instead of 304):
+
+| C | tok/s | vs default | TTFT p50 / p99 (ms) | ITL p50 / p99 (ms) | decode step % | preemptions |
+|---|---|---|---|---|---|---|
+| 1 | 94.6 | -2.9% | 35.8 / 56.9 | 10.42 / 10.66 | 90.4% | 0 |
+| 4 | 351.2 | -1.0% | 93.1 / 149.7 | 10.71 / 10.97 | 90.6% | 0 |
+| 16 | 1032.8 | -0.9% | 171.2 / 406.4 | 12.38 / 109.94 | 89.0% | 0 |
+| 64 | 1780.0 | -0.1% | 536.7 / 2008.7 | 18.13 / 184.46 | 91.2% | 272 |
+
+**Token budget 512 instead of 2048** (default mode, KV pool 1464 blocks: smaller activations):
+
+| C | tok/s | TTFT p50 / p99 (ms) | ITL p50 / p99 (ms) | time in prefill steps | preemptions |
+|---|---|---|---|---|---|
+| 16 | 1043.0 | 93.5 / 425.1 | 12.47 / **47.54** | 24% | 0 |
+| 64 | 1835.4 | 455.6 / 1867.7 | 18.58 / **55.50** | 56% | 235 |
+
+What the numbers show (each backed by the columns above):
+1. **Decode steps run at 89-94% of the bandwidth ceiling at every concurrency.** The low
+   "% of ceiling" at C=64 is not decode inefficiency.
+2. **At C=64 the workload is prefill-heavy:** 95k prefill vs 32k decode tokens per run (prompts
+   average ~300 tokens, answers 128), and 47% of the time is in steps that carry prefill.
+   Prefill is compute-bound (a 2048-token prefill takes ~174 ms), the decode ceiling ignores it.
+3. **KV capacity limits C=64 on 8 GB:** 64 requests of ~424 tokens need ~27k positions, the pool
+   has 21k, so 383 preemptions (recompute = extra prefill: 95k vs 88k prefill tokens with the
+   larger budget-512 pool and 235 preemptions).
+4. **ITL p99 is set by the mixed steps:** a decode token that shares a step with a 2048-token
+   prefill chunk waits ~150-175 ms. Budget 512 cuts ITL p99 from 177.5 to 55.5 ms at C=64 and
+   lowers TTFT p50/p99, at the same or higher throughput (bigger pool, fewer preemptions).
+   This is the chunked-prefill trade-off vLLM and SGLang tune with the same knob.
+
+**nsys, one B=64 decode step** (`scripts/profile_batch.py`, context 200-300, graph replay,
+median of 100 steps): wall 16.75 ms, GPU busy 16.07 ms (0.68 ms host: plan, input copy,
+argmax readback).
+
+| op | kernels/step | time/step (µs) | share | bytes read/step | GB/s | % roofline |
+|---|---|---|---|---|---|---|
+| attention (FlashInfer decode) | 28 | 5589.0 | 34.8% | 1835.0 MB | 328 | 88.7% |
+| gate_up_proj | 28 | 4051.8 | 25.2% | 1409.3 MB | 348 | 94.0% |
+| down_proj | 28 | 2148.5 | 13.4% | 704.6 MB | 328 | 88.6% |
+| lm_head | 1 | 1735.2 | 10.8% | 622.3 MB | 359 | 96.9% |
+| qkv_proj | 28 | 1397.0 | 8.7% | 469.8 MB | 336 | 90.8% |
+| o_proj | 28 | 746.5 | 4.6% | 234.9 MB | 315 | 85.0% |
+| add_rmsnorm, qk_norm_rope, silu_mul, argmax, gathers | 117 | 345 | 2.1% | | | |
+| **GEMMs + attention** | | 15667.9 | 97.5% | 5.276 GB | 337 | **91.0%** |
+
+At B=64 the GEMMs are cuBLAS/CUTLASS tensor-core GEMMs (`cutlass_80_tensorop_bf16_s16816gemm
+64x64`), no longer GEMVs; they still read every weight once per step, so the step stays
+memory-bound, and attention (64 contexts of K/V) is now a third of it.
+
+Demo (`scripts/demo_phase3.py`, default mode): 8 questions together 472 tok/s vs 100 tok/s
+alone (4.7x); prefix cache TTFT 93.4 ms -> 11.8-14.6 ms with 992 of ~1025 tokens cached; 5/8
+answers identical to running alone, the other 3 diverge at near-ties (fp32 gaps 0.006-0.12
+against bf16 errors 0.21-0.43, same_engine rule). `--batch-invariant`: 8/8 identical.
+
+### Phase 3 result (2026-12-18)
+
+| criterion (docs/phase-3-plan.md section 6) | target | measured | evidence |
+|---|---|---|---|
+| bs=1 decode | >= 98.6 tok/s | 99.7 tok/s (graph runner), 97.4 tok/s in the serving loop incl. prefill | sub-step 5 table, serving table |
+| throughput at 64 concurrent | >= 10x bs=1 | **18.3x** (1782 vs 97.4 tok/s) | serving table |
+| prefix TTFT, 1000-token shared prefix | >= 3x lower | **7.2x** (88.6 -> 12.4 ms) | sub-step 4 |
+| exact prefix hit counts | exact | 2832 of 2832 expected tokens | tests/test_engine.py |
+| default mode: batched == alone | equal or near-tie | all divergences near-ties (fp32 verdict) | tests/test_engine.py, test_model_runner.py |
+| batched accuracy (972 positions) | <= reference 0.2651 | 0.1901 (default), 0.1804 (batch-invariant) | test_model_runner.py, test_batch_invariant.py |
+| batch-invariant mode | bit-identical | tokens and logits bit-identical (batch, chunking, preemption, prefix hits) | tests/test_batch_invariant.py |
+| preemption stress, no leaks | all blocks back | yes, 3 preemptions in the test, 383 in the C=64 bench | tests/test_engine.py |
+| no OOM, peak VRAM | report | peak 5.97 GiB allocated (KV pool 2.24 GiB), worst step 85.7% of the device | sub-step 5, serving table |

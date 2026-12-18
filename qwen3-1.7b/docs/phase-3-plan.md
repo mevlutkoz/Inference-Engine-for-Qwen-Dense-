@@ -270,3 +270,12 @@ staggered arrivals, preemption, prefix-cache hits, and teacher-forced prefill = 
 token per step; accuracy better than the reference. Cost: 0-5% except one long request
 (+26% at 8192 context, no split-KV). A fixed-position split-KV (chunk boundaries at absolute
 positions, merged in a fixed order) would remove that and stay invariant; left open.
+
+**2026-12-18, sub-step 7: benchmark, profile, docs.** Fixed-concurrency closed-loop load
+(`benchmarks/serving_bench.py`) instead of Poisson arrivals: at a fixed C the batch size is
+known, which is what the "throughput vs concurrency" criterion asks for. Added a per-step
+breakdown (decode-only vs steps with prefill) after the first run showed 45.8% of the ceiling at
+C=64; it showed decode steps at 89-94% of their ceiling, a prefill-heavy workload and KV capacity
+preemptions. Token budget 512 measured as an alternative (ITL p99 177.5 -> 55.5 ms, throughput
++3%); the default stays 2048 for now (open question in docs/phase-3.md). nsys profile of a B=64
+step: GEMMs + attention 97.5% of GPU time at 91.0% of the roofline.
