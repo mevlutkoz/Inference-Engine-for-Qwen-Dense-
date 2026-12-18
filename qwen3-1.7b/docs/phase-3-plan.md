@@ -279,3 +279,27 @@ C=64; it showed decode steps at 89-94% of their ceiling, a prefill-heavy workloa
 preemptions. Token budget 512 measured as an alternative (ITL p99 177.5 -> 55.5 ms, throughput
 +3%); the default stays 2048 for now (open question in docs/phase-3.md). nsys profile of a B=64
 step: GEMMs + attention 97.5% of GPU time at 91.0% of the roofline.
+
+## 9. Progress and handoff
+
+**2026-12-18: phase 3 is COMPLETE** (last commit: "serving benchmark, B=64 profile, docs and
+demo"). The phase-end protocol is done: `docs/phase-3.md`, `docs/BENCHMARKS.md` "Phase 3
+result", demo `scripts/demo_phase3.py`, glossary, README status, `requirements.lock` checked
+(unchanged: nothing was installed in phase 3), full suite green (309 tests). The 5
+comprehension questions were asked and their answers shown.
+
+**Next:** phase 4 (sampling and structured output), only when the user says "Faz 4'e başla";
+it starts with `docs/phase-4-plan.md` and waits for approval.
+
+Open items carried forward (details in `docs/phase-3.md`, "Open questions"):
+- token budget 2048 vs 512 (512: ITL p99 177.5 -> 55.5 ms at C=64; long single prompts not
+  measured yet);
+- conservative KV pool sizing (~300 MiB unused at util 0.9);
+- no split-KV in the batch-invariant attention (+26% for one 8192-token request);
+- the phase 2 contiguous path still exists (phase 2 tests and profiler use it).
+
+Practical notes for the next session:
+- `uv pip freeze` must be run as `uv pip freeze --python .venv/bin/python`: the shell has
+  another project's VIRTUAL_ENV set.
+- Benchmarks: check `cat /sys/class/power_supply/ADP0/online` (1 = AC) first; one bench per
+  command; GEMM benchmarks must rotate weight copies (32 MiB L2 otherwise inflates results).
