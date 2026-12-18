@@ -1,0 +1,208 @@
+# Phase 4 plan: sampling and structured output
+
+Status: **approved by the user on 2026-12-18**, including the new dependency `xgrammar==0.2.9`.
+
+## 1. What will we do in this phase?
+
+Replace the engine's single `argmax` with a real sampler. Every request in a batch can have its
+own temperature, top-k, top-p, min-p, penalties, seed, stop strings and logprobs request. On
+top of the sampler we add structured output: a request can demand JSON that follows a schema
+or text that matches a regex, and every token the model is not allowed to produce is masked
+out before sampling. Generated tokens are turned back into text incrementally, so streaming
+(phase 5) never prints a half-written Turkish character.
+
+## 2. Why is it needed?
+
+After phase 3 the engine is fast and serves 64 requests at once, but it can only do one thing:
+pick the most likely token (`logits.argmax(dim=-1)` in `LLMEngine.step`). What is missing:
+
+- **Diversity:** chat models are tuned to be sampled (Qwen3 recommends temperature 0.6, top-p
+  0.95, top-k 20 in thinking mode). Greedy decoding on Qwen3 tends to loop.
+- **Control:** applications need stop strings (`"\n\n"`, `"</answer>"`), penalties against
+  repetition, logprobs (for scoring, classifiers, confidence), and reproducible runs (seeds).
+- **Machine-readable output:** tool calling and agents need output that *always* parses. Asking
+  the model nicely in the prompt works most of the time; masking works every time.
+- **Text, not ids:** a Turkish `ğ` is 2 bytes in UTF-8, and an emoji is 4. The tokenizer can
+  split them across tokens: measured on our tokenizer, `" 🚀"` comes out as 3 tokens and the
+  first two decode to nothing valid. A streaming server must hold those bytes back.
+
+Cost model: one decode step at bs=1 takes ~10 ms. The logits row has 151,936 entries
+(608 KB in fp32). A sampler that reads it a few times costs ~10-50 µs on the GPU, i.e. well
+under 1% of a step, if it does not sort the vocabulary and does not add CPU syncs. A full sort
+of 64 x 151,936 values is a different story, which is why sort-free kernels matter (sub-step 1).
+
+## 3. Options and SOTA
+
+| Topic | Option | Who uses it | Pros | Cons |
+|---|---|---|---|---|
+| top-k / top-p | sort the vocabulary, cumulative sum, cut | HF `generate`, older vLLM fallback | simple, exact | a full sort per row: slow at large batch and vocab |
+| | **sort-free rejection sampling** (FlashInfer: draw, check the drawn token against a pivot, retry within a shrinking range) | **vLLM V1 (FlashInfer sampler), SGLang (SOTA)** | no sort, one fused kernel, per-row parameters | needs a kernel library; random stream tied to the row index |
+| Seeded sampling | one global generator per batch | simple engines | one launch | the result depends on which other requests are in the batch |
+| | per-request `torch.Generator`, one noise launch per seeded row | **vLLM V1** | seed belongs to the request | one extra launch per seeded request |
+| | **counter-based noise keyed by (seed, output index)**, Gumbel-max / exponential race | **SGLang deterministic mode (`multinomial_with_seed`)** | one kernel, independent of batch position, survives preemption | our own kernel |
+| Penalties | per-step `[rows, vocab]` token counts from padded token ids (`scatter_add`) | **vLLM V1** | stateless, survives preemption | rebuilds counts every step |
+| | persistent per-request count tensors, updated incrementally | SGLang (penalizer orchestrator) | O(1) per step | state to keep in sync with preemption |
+| Logprobs | **raw**: log-softmax of the model's logits, before penalties/temperature | **vLLM V1 default** | the model's own belief; comparable across settings | not the distribution actually sampled from |
+| | processed: after penalties, temperature, top-k/p | vLLM V0, `logprobs_mode` option in V1 | what the sampler used | depends on sampling settings |
+| Stop strings | **check the newly decoded text (plus a short tail) for every stop string; hold back up to `len(stop) - 1` characters while streaming** | **vLLM V1 detokenizer** | catches strings split across tokens; nothing is shown then taken back | per-token string work on the CPU |
+| Incremental detokenization | prefix/read offsets: re-decode a small window, emit only when no U+FFFD at the end | vLLM V0, TGI | pure Python, easy to explain | re-decodes a window per token |
+| | **`tokenizers.decoders.DecodeStream`** (same idea, in Rust) | **vLLM V1 fast path** | fast, already in our venv (tokenizers 0.23.3) | a black box unless we explain the algorithm |
+| Structured output | regex/JSON -> finite-state machine, token index precomputed (Outlines, `outlines-core`) | Outlines, TGI | simple masks at runtime | slow compilation, poor fit for recursive JSON |
+| | **pushdown automaton (CFG) with context-independent tokens precomputed** (XGrammar, XGrammar-2 since 2026) | **vLLM (default choice in `auto` mode for JSON schema), SGLang, TensorRT-LLM, MLC (SOTA)** | full JSON schema + regex + EBNF, µs-level masks, compile cache | a new dependency |
+| | Earley parser + lexer in Rust (llguidance 1.11) | vLLM `guidance` backend, Azure | no compile step, very broad JSON-schema coverage | second-best fit for our "learn one well" goal |
+| Mask timing | compute the mask after the forward pass | naive | simple | the CPU mask time adds to every step |
+| | **compute the bitmask on the CPU while the GPU runs the forward pass** | **vLLM V1, SGLang (overlap)** | hidden latency | the matcher must already know the previous token |
+
+## 4. Our choices and why
+
+- **Pipeline order = vLLM V1**, applied to fp32 logits of the rows that sample this step:
+
+  ```
+  logits --> raw logprobs (if asked) --> grammar bitmask (-inf) --> min_tokens (EOS -inf)
+         --> penalties --> temperature --> min-p --> top-k --> top-p --> draw token
+  ```
+  - Greedy rows (`temperature == 0`) take `argmax` after the bitmask and penalties.
+  - An all-greedy batch keeps today's single `argmax` (fast path).
+  - HF applies min-p *after* top-k/top-p; the phase document explains the difference, and tests
+    use our documented order.
+- **Unseeded rows:** FlashInfer's fused, sort-free `top_k_top_p_sampling_from_logits` with
+  per-row tensors for temperature, top-k and top-p, plus `min_p_sampling_from_probs` when min-p is
+  set. Verified today on sm_120 (it JIT-compiled and ran). FlashInfer's `batch_invariant=True`
+  sampling raises on sm_120 ("limit is SM100/SM103/SM107"), like its GEMM and attention.
+- **Seeded rows: our own Triton kernel**, the exponential race `argmax(p_i / E_i)`, `E_i ~ Exp(1)`,
+  with noise from Philox keyed by `(seed, output index)`.
+  - Measured today: FlashInfer's per-row seed tensor still gives a different token when the
+    same (seed, offset, logits) sits in a different row. A seed in FlashInfer is therefore not
+    a property of the request.
+  - With our key, a seeded request gets the same random numbers whatever batch it is in and
+    after a preemption, because the output index does not change when the request is
+    recomputed.
+  - In `batch_invariant` mode the logits are already bit-identical, so seeded sampled outputs
+    become bit-identical alone vs in any batch.
+  - top-k / top-p / min-p filtering for these rows uses FlashInfer's deterministic row-wise
+    masking kernels, or ours if those depend on the row.
+  - Sub-step 2 measures this kernel against the FlashInfer path. If it is as fast, it may
+    serve every row; that decision is made on numbers and logged.
+- **Penalties:** vLLM V1 semantics. Repetition penalty (CTRL/HF formula: divide positive
+  logits, multiply negative ones) over prompt + output tokens. Presence and frequency
+  (OpenAI formula) over output tokens only. Counts are rebuilt each step with `scatter_add`
+  from padded token ids: stateless, so preemption cannot desync them. If profiling shows it
+  matters at B=64, switch to incremental counts.
+- **`min_tokens`:** small and needed by the API phase. Stop tokens get -inf until the request
+  has that many output tokens.
+- **Logprobs:** raw (vLLM V1 default). Per sampled token we return its logprob and the top-N
+  alternatives (N <= 20, like OpenAI), computed on the GPU and copied in the same sync as the
+  tokens. Prompt logprobs are out of scope (phase 5 if the API needs `echo`).
+- **Detokenization: `DecodeStream`** as the engine path, one per request. Our own short
+  prefix/read-offset reference implementation in the tests explains the algorithm and
+  cross-checks it.
+- **Stop strings:** vLLM V1 algorithm.
+  - After each token, search the new text plus the last `max_stop_len - 1` characters.
+  - On a match, truncate (the stop string is excluded unless `include_stop_str_in_output`) and
+    finish the request with `finish_reason="stop"`.
+  - Streaming output holds back `max_stop_len - 1` characters.
+  - Stop token ids (`stop_token_ids`) are checked on ids, before detokenization.
+- **Structured output: XGrammar 0.2.9** (needs your approval as a new dependency, see section 7).
+  - JSON schema, regex and EBNF.
+  - A `GrammarCompiler` with a cache, so a schema is compiled once.
+  - One `GrammarMatcher` per request; the bitmask is an int32 `[rows, ceil(V/32)]` in pinned
+    memory.
+  - **Overlap:** launch the forward pass, fill the bitmasks on the CPU while the GPU works, then
+    copy them and apply them to the logits.
+  - Model vocab (151,936) > tokenizer vocab (151,669): the padding ids are always masked.
+  - Tests use `enable_thinking=False`. A grammar that allows a free `<think>` block first is a
+    phase 5 topic (reasoning parser, structural tags).
+- **CUDA graphs:** the decode graph still ends at the logits. The sampler runs after it, eager
+  (as in vLLM V1), with preallocated parameter buffers so it allocates nothing per step.
+
+## 5. Sub-steps
+
+1. **SamplingParams and the batched sampler (unseeded).**
+   - Validated params: temperature, top-k, top-p, min-p, `max_new_tokens`.
+   - Per-step parameter tensors built only for the rows that sample.
+   - Greedy fast path; FlashInfer sort-free path for the rest.
+   - Tests: an exact distribution check (chi-square against the analytically filtered
+     distribution) for each parameter and for a batch with mixed parameters; temperature 0 ==
+     greedy; every phase 3 greedy test unchanged.
+   - Measure: sampler µs at B = 1/16/64 vs a sort-based torch reference.
+2. **Seeded sampling.**
+   - Triton exponential-race kernel keyed by (seed, output index).
+   - Tests: the same seed gives the same tokens across runs, batch positions, batch
+     compositions and after preemption (bit-identical in `batch_invariant` mode; in default
+     mode the same batch gives the same result).
+   - Chi-square distribution test of the kernel. Measured against FlashInfer.
+3. **Penalties and min_tokens.**
+   - Repetition/presence/frequency with vLLM semantics; min_tokens.
+   - Tests: exact equality with a plain-torch reference, and with HF
+     `RepetitionPenaltyLogitsProcessor`; correct after preemption (counts come from token_ids).
+4. **Logprobs.**
+   - Sampled-token logprob + top-N, raw mode.
+   - Tests: equality with fp32 `log_softmax` of the same logits; greedy token has rank 1;
+     mixed batch (some rows ask, some do not).
+5. **Incremental detokenization and stop strings.**
+   - `DecodeStream` per request; text and finish reasons on the request; hold-back for
+     streaming; `stop`, `stop_token_ids`, `include_stop_str_in_output`.
+   - Tests:
+     - Turkish (ş ğ ı İ ç ö ü) and emoji text: the streamed chunks joined == the full decode,
+       and no chunk contains U+FFFD.
+     - Each stop string is split at every possible token boundary.
+     - The stop string is excluded or included as asked.
+     - The reference offset algorithm == `DecodeStream`.
+6. **Structured output with XGrammar** (after the dependency is approved).
+   - Grammar compiler with a cache; matcher per request.
+   - Bitmask fill overlapped with the forward pass; apply kernel on sm_120 verified first.
+   - Tests:
+     - JSON schema validity with pydantic, which is already in the venv.
+     - Regex with `re.fullmatch`.
+     - A masked token is never sampled.
+     - Correct after preemption: the matcher only sees accepted tokens.
+   - Measure: ITL with and without the grammar, overlap on vs off.
+7. **Benchmark, profile, docs.**
+   - Sampling cost table (greedy vs each mode, B = 1/16/64), structured-output overhead, serving
+     run with Qwen3's recommended sampling settings.
+   - nsys view of the sampler kernels.
+   - `docs/phase-4.md`, demo `scripts/demo_phase4.py`, BENCHMARKS, glossary, questions.
+
+## 6. Success criteria and tolerances (fixed now)
+
+- **Every sampling parameter has a test** (roadmap criterion).
+  - Distribution tests use fixed seeds, so they are deterministic, not flaky. They pass if the
+    chi-square p-value is > 1e-3 with >= 100k draws.
+  - Penalties: exact (bit-identical fp32) against the torch reference.
+  - Logprobs: within 1e-5 absolute of fp32 `log_softmax` of the same logits.
+- **Seeds.** The same seed gives identical tokens across runs. In `batch_invariant` mode they
+  are identical alone vs in any batch and after preemption.
+- **Streaming text.** Joined chunks == full decode for every test text, and no chunk ever ends
+  in a partial UTF-8 character.
+- **Stop strings.** They are found at every token split position, and the output never contains
+  text after the stop string.
+- **Structured output.** **100% valid** over >= 200 generations (>= 5 JSON schemas + >= 2 regexes,
+  temperature 1.0). The roadmap says "always valid": a single invalid output fails the test.
+- **Latency (measured on AC, median of >= 5 runs).**
+  - All-greedy bs=1 decode stays within 2% of phase 3 (>= 97.7 tok/s vs 99.7).
+  - Sampling with top-k/top-p at bs=1 within 3% of greedy, and at B=64 within 5%.
+  - JSON-schema decoding at bs=1: ITL within 10% of unconstrained, with the overlap.
+- Full test suite green; peak VRAM reported.
+
+## 7. Risks and open questions
+
+- **New dependency (approval needed): `xgrammar==0.2.9`.**
+  - What it does: compiles JSON schemas, regexes and EBNF grammars and produces per-step token
+    bitmasks.
+  - Alternatives: llguidance (Rust Earley parser, vLLM's other backend), or our own FSM
+    (weeks of work, and no recursive JSON).
+  - `uv pip install --dry-run` in our venv: it adds **only xgrammar itself**. Its requirements
+    (torch, triton, transformers, pydantic, numpy, apache-tvm-ffi) are already installed at
+    compatible versions, and nothing gets upgraded.
+  - Its GPU apply kernel must be checked on sm_120 before we rely on it. If it fails, the
+    fallback is one `masked_fill` with an unpacked mask, or our own small Triton kernel.
+- FlashInfer sampling kernels JIT-compiled on first use (~7 min for `topk` + `sampling`). They
+  are now cached in the venv; a fresh venv pays it once.
+- The Philox noise in our seeded kernel uses `tl.rand`; its stream for a given (seed, offset)
+  must be stable across Triton versions for seeds to stay reproducible across upgrades. We
+  pin triton 3.9 and document it.
+- Qwen3 thinking mode plus a grammar: out of scope here (phase 5), stated in the limitations.
+
+## 8. Change log
+
+- 2026-12-18: plan approved ("SOTA yaklaşım buysa devam et"); xgrammar 0.2.9 approved.
