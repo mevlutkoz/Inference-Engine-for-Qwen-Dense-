@@ -32,6 +32,16 @@ class SamplingParams:
     # index), so the same seed gives the same tokens in any batch and after preemption
     # (bit-identical in batch-invariant mode, where the logits are bit-identical too).
     seed: int | None = None
+    # Penalties (vLLM semantics, applied to the logits before temperature, greedy rows too):
+    # repetition (HF/CTRL formula): every token seen in the prompt or the output so far has its
+    # logit divided by the penalty if positive, multiplied if negative. 1.0 = off; > 1 discourages.
+    repetition_penalty: float = 1.0
+    # OpenAI formulas, output tokens only: logit -= frequency_penalty * (times the token was
+    # generated), logit -= presence_penalty * (1 if it was generated at all). 0.0 = off.
+    frequency_penalty: float = 0.0
+    presence_penalty: float = 0.0
+    # Stop tokens (EOS) are forbidden until this many tokens have been generated.
+    min_tokens: int = 0
     keep_logits: bool = False  # tests: keep each sampled step's logits (fp32, CPU)
 
     def __post_init__(self):
@@ -45,9 +55,20 @@ class SamplingParams:
             raise ValueError(f"top_p must be in (0, 1], got {self.top_p}")
         if not 0.0 <= self.min_p <= 1.0:
             raise ValueError(f"min_p must be in [0, 1], got {self.min_p}")
+        if not self.repetition_penalty > 0.0:
+            raise ValueError(f"repetition_penalty must be > 0, got {self.repetition_penalty}")
+        for name in ("frequency_penalty", "presence_penalty"):
+            if not -2.0 <= getattr(self, name) <= 2.0:  # OpenAI's range
+                raise ValueError(f"{name} must be in [-2, 2], got {getattr(self, name)}")
+        if not 0 <= self.min_tokens <= self.max_new_tokens:
+            raise ValueError(f"min_tokens must be in [0, max_new_tokens], got {self.min_tokens}")
         if self.seed is not None and not (isinstance(self.seed, int) and 0 <= self.seed < 2**64):
             raise ValueError(f"seed must be an int in [0, 2^64), got {self.seed!r}")
 
     @property
     def greedy(self) -> bool:
         return self.temperature == 0.0
+
+    @property
+    def has_penalties(self) -> bool:
+        return self.repetition_penalty != 1.0 or self.frequency_penalty != 0.0 or self.presence_penalty != 0.0

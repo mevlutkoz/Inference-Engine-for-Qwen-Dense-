@@ -280,3 +280,29 @@ of 64 x 151,936 values is a different story, which is why sort-free kernels matt
       fixed-size chunks keeps batch invariance and would cut the R=1 cost; to be decided
       with the end-to-end bs=1 numbers of sub-step 7.
     - Seeded top-p without top-k pays a full sort.
+- 2026-12-18, sub-step 3 (penalties, min_tokens):
+  - **Incremental counts instead of a per-step rebuild** (the fallback this plan named).
+    - Rebuilding the counts means turning every row's token history from Python lists into
+      tensors at every step: milliseconds at 64 x ~2000 tokens.
+    - Each penalized request now gets a slot in a GPU pool: int32 counts [V] and a bool
+      prompt mask [V]. The slot is built once and +1'd on the GPU after every sampled token.
+    - Preemption drops K/V, never tokens, so the counts stay valid; slots are released when
+      the request finishes.
+  - **Repetition penalty matches HF bit for bit, not vLLM.**
+    - Measured: HF's x / rep (rep a Python float) equals x * fp32(1/rep), with the reciprocal
+      taken in double.
+    - A true division (vLLM) differs by 1 ulp on 23% of values; fp32(1)/fp32(rep) differs for
+      1.1.
+    - The kernel gets inv_rep from the host. It is launched with enable_fp_fusion=False so
+      `x - freq*c` is not fused into an FMA; a mutant with fusion on fails the bit-exact test.
+  - **Tests.**
+    - Bit-identical to HF's RepetitionPenaltyLogitsProcessor plus bincount formulas over 6
+      steps, for 14 requests.
+    - The slot pool grows from 8 to 32 slots and frees them; min_tokens.
+    - Engine: alone == batched == preempted, and no slot leaks.
+    - Mutants caught: FMA on, counts not updated, prompt ignored, stale slot, true division.
+  - **Cost.** Kernel time at R=64 with every row penalized:
+    - The penalty kernel takes 340-358 µs. It moves ~127 MB, ~96% of the roofline.
+    - k20/p0.95 + penalties: 1229 µs vs 243 µs without penalties, mostly because torch.topk on
+      fp32 costs 632 µs vs ~230 µs on bf16.
+    - Open: fp32 top-k after penalties.

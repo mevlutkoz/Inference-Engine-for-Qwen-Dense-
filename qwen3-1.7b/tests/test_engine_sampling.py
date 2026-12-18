@@ -98,3 +98,38 @@ def test_seeded_requests_identical_alone_batched_and_preempted(setup):
         assert b.output_ids == alone[n], f"preempted {n} ({b.num_preemptions}x)"
     print(f"\n{preemptions} preemptions; sample: {tok.decode(alone['rope'])!r}")
     assert preemptions > 0
+
+
+def test_penalized_requests_identical_alone_batched_and_preempted(setup):
+    """Penalty counts are incremental GPU state; preemption (recompute) must not disturb them,
+    and every slot is returned when the requests finish."""
+    tok, eng, prompts, model = setup
+    names = GREEDY + SAMPLED
+    pen = {n: SamplingParams(max_new_tokens=NEW, ignore_eos=True, repetition_penalty=1.3, frequency_penalty=0.4,
+                             presence_penalty=0.2, **({"temperature": 0.9, "seed": 7 + i} if i % 2 else {}))
+           for i, n in enumerate(names)}
+    alone = {n: eng.generate([prompts[n]], pen[n])[0].output_ids for n in names}
+    plain = {n: eng.generate([prompts[n]], COLD)[0].output_ids for n in GREEDY}
+    together = eng.generate([prompts[n] for n in names], [pen[n] for n in names])
+    assert eng.sampler.num_slots_in_use == 0
+    small = LLMEngine(model, tok.eos_token_ids, num_blocks=1 + 80, max_batched_tokens=512,
+                      enable_prefix_caching=False)
+    stressed = small.generate([prompts[n] for n in names], [pen[n] for n in names])
+    assert small.scheduler.num_preemptions > 0 and small.sampler.num_slots_in_use == 0
+    del small
+    for n, a, b in zip(names, together, stressed):
+        assert a.output_ids == alone[n], f"batched {n}"
+        assert b.output_ids == alone[n], f"preempted {n}"
+    assert any(alone[n] != plain[n] for n in GREEDY)  # guard: the penalties change the text
+    print(f"\npenalized: {tok.decode(alone['haiku'])!r}\nplain:     {tok.decode(plain['haiku'])!r}")
+
+
+def test_min_tokens_delays_eos(setup):
+    tok, eng, prompts, _ = setup
+    short = eng.generate([prompts["math"]], SamplingParams(max_new_tokens=64))[0]
+    assert short.finish_reason == "eos" and len(short.output_ids) < 20  # guard: it stops early
+    forced = eng.generate([prompts["math"]], SamplingParams(max_new_tokens=64, min_tokens=20))[0]
+    assert len(forced.output_ids) >= 20
+    assert not set(forced.output_ids[:20]) & set(tok.eos_token_ids)
+    print(f"\n{len(short.output_ids)} tokens: {tok.decode(short.output_ids)!r}\n"
+          f"min_tokens=20 -> {len(forced.output_ids)} tokens ({forced.finish_reason})")

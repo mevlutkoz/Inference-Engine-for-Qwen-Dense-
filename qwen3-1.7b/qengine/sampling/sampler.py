@@ -3,7 +3,8 @@
 Pipeline (vLLM V1 order; later sub-steps add their stages where marked):
 
     logits [R, V] (model dtype)
-      -> (sub-step 3: penalties)
+      -> penalties          repetition / frequency / presence, min_tokens   (fp32 copy;
+                            qengine/kernels/penalties.py; greedy rows are penalized too)
       -> temperature        x / T
       -> min-p              drop p < min_p * max(p)
       -> top-k              keep the k most likely
@@ -45,6 +46,7 @@ import qengine.cuda_env  # noqa: F401  (explicit: CUDA_HOME before flashinfer)
 import flashinfer.sampling as fis
 import torch
 
+from qengine.kernels.penalties import apply_penalties
 from qengine.kernels.seeded_sampling import philox_key, seeded_sample
 from qengine.sampling.params import SamplingParams
 
@@ -59,6 +61,16 @@ class Sampler:
         self.device = torch.device(device)
         self.generator: torch.Generator | None = None  # None = torch's default CUDA generator
         self._alloc(max_rows)
+        # Penalty state, one slot per request that uses penalties (allocated on first use):
+        #   counts[slot, t]      how many times token t was generated (int32)
+        #   prompt_seen[slot, t] token t occurs in the prompt (repetition penalty only)
+        # Built once from the request's tokens, then +1 on the GPU for every sampled token. A
+        # preemption drops only K/V, never tokens, so the counts stay valid; release() frees the
+        # slot when the request finishes. Doubles when full (8, 16, ... slots x 0.76 MB).
+        self.counts: torch.Tensor | None = None
+        self.prompt_seen: torch.Tensor | None = None
+        self._slot_of: dict[str, int] = {}
+        self._free_slots: list[int] = []
 
     def _alloc(self, rows: int):
         # Pinned host staging buffers, written by the CPU each step and copied with
@@ -74,11 +86,96 @@ class Sampler:
         self.max_rows = rows
 
     @torch.no_grad()
-    def __call__(self, logits: torch.Tensor, params: list[SamplingParams],
-                 steps: list[int] | None = None) -> torch.Tensor:
-        """logits: [R, V] on the GPU, params: R SamplingParams, steps: R output indices (how many
-        tokens each request has generated so far; required when a row has a seed). Returns int64
-        tokens [R] (GPU). The caller's logits are never modified."""
+    def __call__(self, logits: torch.Tensor, params: list[SamplingParams], steps: list[int] | None = None,
+                 requests: list | None = None) -> torch.Tensor:
+        """logits: [R, V] on the GPU, params: R SamplingParams.
+        steps: R output indices (tokens generated so far); needed for seeds and min_tokens.
+        requests: R objects with request_id, prompt_len, token_ids and eos_token_ids; needed for
+        penalties and min_tokens. Returns int64 tokens [R] (GPU). The caller's logits are never
+        modified."""
+        pen = [i for i, p in enumerate(params) if p.has_penalties]
+        if pen or any(p.min_tokens > 0 for p in params):
+            logits = self.penalized_logits(logits, params, steps, requests)
+        tokens = self._draw(logits, params, steps)
+        if pen:
+            # The sampled tokens join the counts on the GPU: no host round trip.
+            rows = torch.tensor(pen, pin_memory=True).to(self.device, non_blocking=True)
+            slots = torch.tensor([self._slot_of[requests[i].request_id] for i in pen],
+                                 pin_memory=True).to(self.device, non_blocking=True)
+            self.counts.index_put_((slots, tokens.index_select(0, rows)),
+                                   torch.ones(len(pen), dtype=torch.int32, device=self.device), accumulate=True)
+        return tokens
+
+    def penalized_logits(self, logits: torch.Tensor, params: list[SamplingParams], steps: list[int] | None,
+                         requests: list | None) -> torch.Tensor:
+        """fp32 copy of the logits with penalties and min_tokens applied (before temperature)."""
+        if steps is None or requests is None:
+            raise ValueError("penalties and min_tokens need steps and requests")
+        x = logits.to(torch.float32, copy=True)
+        pen = [i for i, p in enumerate(params) if p.has_penalties]
+        if pen:
+            slots = [self._slot(requests[i]) for i in pen]
+            # 1 / rep in double, then fp32: exactly what HF's x / rep does (see the kernel).
+            f = torch.tensor([[params[i].repetition_penalty for i in pen],
+                              [1.0 / params[i].repetition_penalty for i in pen],
+                              [params[i].frequency_penalty for i in pen], [params[i].presence_penalty for i in pen]],
+                             dtype=torch.float32, pin_memory=True)
+            ix = torch.tensor([pen, slots], dtype=torch.int64, pin_memory=True)
+            f, ix = f.to(self.device, non_blocking=True), ix.to(self.device, non_blocking=True)
+            apply_penalties(x, ix[0], ix[1], self.counts, self.prompt_seen, f[0], f[1], f[2], f[3])
+        # min_tokens: stop tokens are impossible until enough tokens exist (ignore_eos requests
+        # have no stop tokens to forbid).
+        r_idx, t_idx = [], []
+        for i, p in enumerate(params):
+            if steps[i] < p.min_tokens and not p.ignore_eos:
+                for t in requests[i].eos_token_ids:
+                    r_idx.append(i)
+                    t_idx.append(t)
+        if r_idx:
+            ix = torch.tensor([r_idx, t_idx], dtype=torch.int64, pin_memory=True).to(self.device, non_blocking=True)
+            x.index_put_((ix[0], ix[1]), torch.tensor(float("-inf"), device=self.device))
+        return x
+
+    def _slot(self, req) -> int:
+        s = self._slot_of.get(req.request_id)
+        if s is not None:
+            return s
+        if not self._free_slots:
+            self._grow_slots()
+        s = self._free_slots.pop()
+        self._slot_of[req.request_id] = s
+        self.counts[s].zero_()
+        self.prompt_seen[s].zero_()
+        prompt = torch.tensor(req.token_ids[:req.prompt_len], pin_memory=True).to(self.device, non_blocking=True)
+        self.prompt_seen[s, prompt] = True
+        out = req.token_ids[req.prompt_len:]
+        if out:  # a request whose penalties start late (or a rebuilt state) counts what it has
+            ids = torch.tensor(out, pin_memory=True).to(self.device, non_blocking=True)
+            self.counts[s].index_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
+        return s
+
+    def _grow_slots(self):
+        old = 0 if self.counts is None else self.counts.shape[0]
+        new = max(8, 2 * old)
+        counts = torch.zeros(new, self.vocab_size, dtype=torch.int32, device=self.device)
+        seen = torch.zeros(new, self.vocab_size, dtype=torch.bool, device=self.device)
+        if old:
+            counts[:old] = self.counts
+            seen[:old] = self.prompt_seen
+        self.counts, self.prompt_seen = counts, seen
+        self._free_slots.extend(range(new - 1, old - 1, -1))
+
+    def release(self, request_id: str) -> None:
+        """The request finished: its penalty slot (if any) becomes free."""
+        s = self._slot_of.pop(request_id, None)
+        if s is not None:
+            self._free_slots.append(s)
+
+    @property
+    def num_slots_in_use(self) -> int:
+        return len(self._slot_of)
+
+    def _draw(self, logits: torch.Tensor, params: list[SamplingParams], steps: list[int] | None) -> torch.Tensor:
         R = logits.shape[0]
         assert len(params) == R
         if all(p.greedy for p in params):

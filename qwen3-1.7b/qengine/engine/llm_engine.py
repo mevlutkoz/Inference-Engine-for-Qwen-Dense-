@@ -136,7 +136,7 @@ class LLMEngine:
             reqs_s = [out.scheduled[i][0] for i in rows]
             # Output index of the token being sampled: the seeded noise is keyed by it, and it is
             # the same when a preempted request is recomputed.
-            tokens = self.sampler(sel, [r.params for r in reqs_s], [len(r.output_ids) for r in reqs_s])
+            tokens = self.sampler(sel, [r.params for r in reqs_s], [len(r.output_ids) for r in reqs_s], reqs_s)
             for i, t in zip(rows, tokens.tolist()):  # the per-step sync: the host needs the tokens
                 sampled[i] = t
             for j, i in enumerate(rows):
@@ -145,7 +145,10 @@ class LLMEngine:
                     r.step_logits.append(sel[j].float().cpu())
         self.num_steps += 1
         self.last_step_tokens = [n for _, n in out.scheduled]  # for benchmarks: what this step ran
-        return self.scheduler.update(out, sampled)
+        finished = self.scheduler.update(out, sampled)
+        for r in finished:
+            self.sampler.release(r.request_id)  # its penalty slot, if it had one
+        return finished
 
     def generate(self, prompts: list[list[int]], params: SamplingParams | list[SamplingParams] | None = None
                  ) -> list[Request]:
