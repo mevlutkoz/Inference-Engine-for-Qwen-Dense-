@@ -52,6 +52,13 @@ class SamplingParams:
     stop_token_ids: list[int] = field(default_factory=list)
     # Leave special tokens such as <|im_end|> out of the text (vLLM's default).
     skip_special_tokens: bool = True
+    # Structured output (XGrammar), at most one: a JSON schema (dict or JSON text), a regex, or
+    # an EBNF grammar (GBNF syntax). Every sampled token keeps the output a valid prefix, and
+    # the request ends when the grammar is complete (only EOS is legal then). Needs an engine
+    # with a tokenizer.
+    json_schema: dict | str | None = None
+    regex: str | None = None
+    grammar: str | None = None
     # Return log-probabilities: None = off; N = the sampled token's raw logprob and rank plus the
     # N most likely tokens (0 <= N <= 20). See qengine/sampling/logprobs.py.
     logprobs: int | None = None
@@ -83,6 +90,11 @@ class SamplingParams:
         self.stop_token_ids = list(self.stop_token_ids)
         if not all(type(t) is int and t >= 0 for t in self.stop_token_ids):
             raise ValueError(f"stop_token_ids must be non-negative ints, got {self.stop_token_ids!r}")
+        if sum(x is not None for x in (self.json_schema, self.regex, self.grammar)) > 1:
+            raise ValueError("set at most one of json_schema, regex, grammar")
+        if self.structured and self.min_tokens:
+            # Once the grammar is complete only EOS is legal; min_tokens would forbid it too.
+            raise ValueError("min_tokens cannot be combined with structured output")
         if self.logprobs is not None and not (type(self.logprobs) is int and 0 <= self.logprobs <= 20):
             raise ValueError(f"logprobs must be None or an int in [0, 20], got {self.logprobs!r}")
         if self.seed is not None and not (isinstance(self.seed, int) and 0 <= self.seed < 2**64):
@@ -91,6 +103,10 @@ class SamplingParams:
     @property
     def greedy(self) -> bool:
         return self.temperature == 0.0
+
+    @property
+    def structured(self) -> bool:
+        return self.json_schema is not None or self.regex is not None or self.grammar is not None
 
     @property
     def has_penalties(self) -> bool:

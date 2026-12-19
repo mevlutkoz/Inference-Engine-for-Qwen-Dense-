@@ -86,3 +86,4 @@ typer==0.29.3
 typing-extensions==4.16.0
 typing-inspection==0.4.5
 urllib3==2.8.0
+xgrammar==0.2.9

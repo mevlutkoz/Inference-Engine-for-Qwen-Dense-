@@ -24,6 +24,9 @@ dependencies = [
     # cuRAND headers for FlashInfer's sampling kernels (Philox RNG on the GPU). Torch does not
     # bring them; 10.4.2.x is the cuRAND line of CUDA 13.2 (13.3 ships 10.4.3). Phase 4.
     "nvidia-curand==10.4.2.66",
+    # Structured output (phase 4): JSON schema / regex / EBNF -> token bitmask per step. The
+    # grammar engine of vLLM, SGLang and TensorRT-LLM. Approved 2026-12-18.
+    "xgrammar==0.2.9",
     # Correctness reference (phase 1+) and HF baseline (phase 0). Brings
     # huggingface-hub (the `hf` download CLI), tokenizers and safetensors.
     "transformers==5.27.0",

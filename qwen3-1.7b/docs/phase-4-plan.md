@@ -407,9 +407,11 @@ Full suite: 354 passed. Speed unchanged: bs=1 99.7 tok/s, bs=64 4974 tok/s (gree
     - Requests that do not ask pay nothing.
     - Open: building 64 x 20 Python tuples per step in `to_host` is part of the ~0.5 ms at
       C=64.
-    - A scratch script driving `LLMEngine.generate` directly measured 79 tok/s at bs=1. That
-      was a property of the script's setup; the phase-3 benchmark re-run today gives 97.2 tok/s,
-      so there is no regression.
+    - A scratch script driving `LLMEngine.generate` directly measured 79 tok/s at bs=1. The
+      phase-3 benchmark re-run today gives 97.2 tok/s, so there is no regression. Cause, found
+      in sub-step 6: the script called build_model without EngineConfig, so model.engine is
+      None and the engine runs without CUDA graphs. Its A/B percentages compare like with
+      like, but not its absolute numbers.
 - 2026-12-19, sub-step 5 (incremental detokenization, stop strings):
   - **`qengine/tokenizer/detokenizer.py`: one IncrementalDetokenizer per request**, created only
     when the engine has a tokenizer (`LLMEngine(..., tokenizer=tok)`); the engine stays
@@ -452,3 +454,50 @@ Full suite: 354 passed. Speed unchanged: bs=1 99.7 tok/s, bs=64 4974 tok/s (gree
     - serving_bench --text, every request detokenized with a never-matching stop:
       - C=1: 97.1 tok/s vs 97.2 tok/s, ITL p50 10.14 ms.
       - C=64: 1775.9 tok/s vs 1779.9 tok/s (-0.2%), ITL p50 17.73 vs 17.68 ms.
+- 2026-12-19, sub-step 6 (structured output, XGrammar 0.2.9):
+  - **Install.** `xgrammar==0.2.9`, the only new package (its dependencies were already in
+    the venv). Pinned in pyproject, uv.lock and requirements.lock.
+    - Importing it takes 3.9 s (tvm_ffi and transformers), so it is imported lazily on the
+      first structured request.
+  - **sm_120.**
+    - XGrammar's CUDA mask kernel is JIT-built through torch's C++ extension builder, which
+      fails here. The Triton backend works: 135 µs at R=64 fp32. torch_native takes 980 µs.
+      We call backend="triton" explicitly.
+  - **`qengine/sampling/structured.py`.**
+    - GrammarBackend: TokenizerInfo built from our tokenizers.Tokenizer (same decoded vocab as
+      AutoTokenizer, tested), with both EOS ids as stop tokens.
+    - The compiler caches grammars by their text.
+    - BatchGrammarMatcher runs single-threaded: 45 µs at R=64 vs 120 µs with 4 threads
+      (measured).
+    - The pinned bitmask covers [R, ceil(V/32)]; apply uses indices=grammar rows.
+  - **Engine flow.**
+    - Forward (queued) -> fill the masks on the CPU -> async copy -> the sampler applies them
+      on its fp32 copy, before penalties -> after the host sync, accept_token. A rejected token
+      raises, because it would be a bug.
+    - matcher.is_terminated() finishes the request even with ignore_eos.
+    - min_tokens together with a grammar is rejected (after completion only EOS is legal).
+    - Raw logprobs are computed before the mask.
+  - **Tests.**
+    - 210 generations at T=1.0 over 5 pydantic schemas (nested, enums, arrays, nullable) and 2
+      regexes, mixed with 8 free requests: all 210 valid, all finished on EOS.
+    - Valid under 16 preemptions; ignore_eos; EBNF.
+    - Padding ids (>= 151,669) are never allowed, and after completion only the EOS ids are.
+    - The mask kernel matches an unpacked reference; untouched rows stay untouched.
+    - The sampler never draws a masked token on its greedy, full, top-k, seeded and penalty
+      paths.
+    - Mutants caught: mask not applied, wrong rows, no accept, default stop ids, no finish at
+      completion.
+    - Test-design fix: the preemption test's pool went from 121 to 51 blocks, because 121 gave
+      0 preemptions and the guard caught it.
+  - **Cost.** `benchmarks/structured_bench.py`, Qwen3-1.7B with CUDA graphs, AC power; median
+    decode-only step, interleaved, 5 rounds.
+
+    | C | free | json (overlap) | json_sync (no overlap) |
+    |---|---|---|---|
+    | 1 | 10.15 ms | 10.21 ms (+0.6%) | 10.42 ms (+2.6%) |
+    | 16 | 10.95 ms | 11.15 ms (+1.8%) | 11.82 ms (+7.9%) |
+    | 64 | 12.62 ms | 13.57 ms (+7.6%) | 15.53 ms (+23.1%) |
+
+    - The criterion (JSON ITL within 10%) holds at every C, and the overlap saves 2-15 points.
+    - Open: the rest at C=64 is the fp32 logits copy, the mask, and accept_token per row on
+      the CPU.

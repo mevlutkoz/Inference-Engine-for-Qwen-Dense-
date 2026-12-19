@@ -16,7 +16,7 @@ import torch
 
 from qengine.cache.paged_kv_cache import PagedKVCache
 from qengine.engine.model_runner import ModelRunner, StepRequest
-from qengine.engine.request import Request, SamplingParams
+from qengine.engine.request import Request, RequestStatus, SamplingParams
 from qengine.engine.scheduler import Scheduler
 from qengine.sampling.logprobs import compute_logprobs, to_host
 from qengine.tokenizer.detokenizer import IncrementalDetokenizer
@@ -56,6 +56,11 @@ class LLMEngine:
         # With a tokenizer every request gets an IncrementalDetokenizer: text, streaming chunks
         # and stop strings. Without one, the engine is token-only (phases 1-3).
         self.tokenizer = tokenizer
+        self.vocab_size = model.cfg.vocab_size
+        self._grammar = None  # GrammarBackend, created by the first structured request
+        # Benchmark switch: False waits for the forward pass before filling the grammar
+        # bitmasks, i.e. no CPU/GPU overlap (to measure what the overlap saves).
+        self.grammar_overlap = True
         self.sampler = Sampler(model.cfg.vocab_size, dev, max_num_seqs)
         self.num_steps = 0
 
@@ -119,8 +124,13 @@ class LLMEngine:
         req = Request(prompt_ids, params or SamplingParams(), self.eos_token_ids, self.cache.block_size, request_id)
         if self.tokenizer is not None:
             req.detok = IncrementalDetokenizer(self.tokenizer, req.params)
-        elif req.params.stop:
-            raise ValueError("stop strings need an engine with a tokenizer")
+        elif req.params.stop or req.params.structured:
+            raise ValueError("stop strings and structured output need an engine with a tokenizer")
+        if req.params.structured:
+            if self._grammar is None:  # built on first use: importing xgrammar alone takes ~4 s
+                from qengine.sampling.structured import GrammarBackend
+                self._grammar = GrammarBackend(self.tokenizer, self.vocab_size, self.scheduler.max_num_seqs)
+            req.matcher = self._grammar.matcher(req.params)
         self.scheduler.add(req)
         return req
 
@@ -146,12 +156,25 @@ class LLMEngine:
             # Output index of the token being sampled: the seeded noise is keyed by it, and it is
             # the same when a preempted request is recomputed.
             ps = [r.params for r in reqs_s]
-            tokens = self.sampler(sel, ps, [len(r.output_ids) for r in reqs_s], reqs_s)
+            # Structured output: the forward pass above is only queued on the GPU, so this CPU
+            # work runs while it computes. The mask depends only on tokens already accepted.
+            g_rows = [j for j, r in enumerate(reqs_s) if r.matcher is not None]
+            bitmask = None
+            if g_rows:
+                if not self.grammar_overlap:
+                    torch.cuda.synchronize(sel.device)
+                bm = self._grammar.fill([reqs_s[j].matcher for j in g_rows], g_rows, len(reqs_s))
+                bitmask = (bm.to(sel.device, non_blocking=True), g_rows)
+            tokens = self.sampler(sel, ps, [len(r.output_ids) for r in reqs_s], reqs_s, bitmask)
             # Raw logprobs: from sel, the model's logits (the sampler never modifies them).
             lg = compute_logprobs(sel, tokens, ps)
             tok_list = tokens.tolist()  # the per-step sync: the host needs the tokens
             for i, t in zip(rows, tok_list):
                 sampled[i] = t
+            for j in g_rows:
+                # A masked token can never be sampled, so a rejection here is a bug, not bad luck.
+                if not reqs_s[j].matcher.accept_token(tok_list[j]):
+                    raise RuntimeError(f"grammar rejected sampled token {tok_list[j]} (request {reqs_s[j].request_id})")
             if lg is not None:  # queued before the sync above, so these copies wait for nothing
                 for j, entry in to_host(lg, tok_list, ps).items():
                     reqs_s[j].logprobs.append(entry)
@@ -162,6 +185,13 @@ class LLMEngine:
         self.num_steps += 1
         self.last_step_tokens = [n for _, n in out.scheduled]  # for benchmarks: what this step ran
         finished = self.scheduler.update(out, sampled)
+        for (r, _), t in zip(out.scheduled, sampled):
+            # The grammar accepted a stop token: the output is complete. Usually that token is
+            # EOS and update() already finished the request; with ignore_eos it did not.
+            if t is not None and r.matcher is not None and r.matcher.is_terminated() \
+                    and r.status != RequestStatus.FINISHED:
+                self.scheduler.finish(r, "eos")
+                finished.append(r)
         if self.tokenizer is not None:
             done = set(map(id, finished))
             for (r, _), t in zip(out.scheduled, sampled):

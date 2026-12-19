@@ -50,6 +50,7 @@ class Request:
         self.finish_reason: str | None = None  # "eos" | "stop" | "length" | "max_model_len"
         self.stop_reason: str | int | None = None  # the stop string or stop token id that matched
         self.detok = None  # IncrementalDetokenizer, when the engine has a tokenizer (phase 4)
+        self.matcher = None  # xgrammar GrammarMatcher for structured output (phase 4)
         self.num_preemptions = 0
         self.step_logits: list[torch.Tensor] = []
         # One TokenLogprob per output token when params.logprobs is set (phase 4). Preemption

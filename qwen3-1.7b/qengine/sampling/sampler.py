@@ -87,15 +87,17 @@ class Sampler:
 
     @torch.no_grad()
     def __call__(self, logits: torch.Tensor, params: list[SamplingParams], steps: list[int] | None = None,
-                 requests: list | None = None) -> torch.Tensor:
+                 requests: list | None = None, bitmask: tuple[torch.Tensor, list[int]] | None = None
+                 ) -> torch.Tensor:
         """logits: [R, V] on the GPU, params: R SamplingParams.
         steps: R output indices (tokens generated so far); needed for seeds and min_tokens.
         requests: R objects with request_id, prompt_len, token_ids and eos_token_ids; needed for
-        penalties and min_tokens. Returns int64 tokens [R] (GPU). The caller's logits are never
-        modified."""
+        penalties and min_tokens. bitmask: (int32 [R, W] on the GPU, rows) from structured
+        output; tokens whose bit is 0 are impossible in those rows. Returns int64 tokens [R]
+        (GPU). The caller's logits are never modified."""
         pen = [i for i, p in enumerate(params) if p.has_penalties]
-        if pen or any(p.min_tokens > 0 for p in params):
-            logits = self.penalized_logits(logits, params, steps, requests)
+        if pen or bitmask is not None or any(p.min_tokens > 0 for p in params):
+            logits = self.penalized_logits(logits, params, steps, requests, bitmask)
         tokens = self._draw(logits, params, steps)
         if pen:
             # The sampled tokens join the counts on the GPU: no host round trip.
@@ -107,11 +109,16 @@ class Sampler:
         return tokens
 
     def penalized_logits(self, logits: torch.Tensor, params: list[SamplingParams], steps: list[int] | None,
-                         requests: list | None) -> torch.Tensor:
-        """fp32 copy of the logits with penalties and min_tokens applied (before temperature)."""
-        if steps is None or requests is None:
+                         requests: list | None, bitmask=None) -> torch.Tensor:
+        """fp32 copy of the logits with the grammar mask, penalties and min_tokens applied
+        (before temperature)."""
+        needs = any(p.has_penalties or p.min_tokens > 0 for p in params)
+        if needs and (steps is None or requests is None):
             raise ValueError("penalties and min_tokens need steps and requests")
         x = logits.to(torch.float32, copy=True)
+        if bitmask is not None:
+            from qengine.sampling.structured import apply_bitmask  # lazy: importing xgrammar takes ~4 s
+            apply_bitmask(x, bitmask[0], bitmask[1])  # -inf stays -inf through the penalties
         pen = [i for i, p in enumerate(params) if p.has_penalties]
         if pen:
             slots = [self._slot(requests[i]) for i in pen]
@@ -127,7 +134,7 @@ class Sampler:
         # ignore_eos) and the request's stop_token_ids.
         r_idx, t_idx = [], []
         for i, p in enumerate(params):
-            if steps[i] < p.min_tokens:
+            if p.min_tokens and steps[i] < p.min_tokens:
                 stops = set(p.stop_token_ids) if p.ignore_eos else set(requests[i].eos_token_ids) | set(p.stop_token_ids)
                 for t in sorted(stops):
                     r_idx.append(i)
