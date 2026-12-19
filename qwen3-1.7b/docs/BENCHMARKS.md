@@ -511,3 +511,86 @@ against bf16 errors 0.21-0.43, same_engine rule). `--batch-invariant`: 8/8 ident
 | batch-invariant mode | bit-identical | tokens and logits bit-identical (batch, chunking, preemption, prefix hits) | tests/test_batch_invariant.py |
 | preemption stress, no leaks | all blocks back | yes, 3 preemptions in the test, 383 in the C=64 bench | tests/test_engine.py |
 | no OOM, peak VRAM | report | peak 5.97 GiB allocated (KV pool 2.24 GiB), worst step 85.7% of the device | sub-step 5, serving table |
+
+## Phase 4 (2026-12-18 .. 2026-12-19): sampling and structured output
+
+Qwen3-1.7B, bf16, CUDA graphs, AC power, medians of 5 interleaved rounds. Details:
+`docs/phase-4.md`, `docs/phase-4-plan.md` section 8.
+
+**Decode step in the engine, all requests with the same settings, vs all-greedy**
+(`benchmarks/sampling_bench.py --label fused_softmax`, 96 tokens, ignore_eos):
+
+| mode | B=1 | B=16 | B=64 |
+|---|---|---|---|
+| greedy | 9.97 ms = 100.3 tok/s | 10.67 ms = 1499.5 tok/s | 12.25 ms = 5225.2 tok/s |
+| temperature 0.7 | +0.7% | +0.8% | +1.5% |
+| top-p 0.9 | +0.8% | +0.8% | +1.8% |
+| min-p 0.05 | +0.9% | +1.0% | +1.7% |
+| Qwen3: T 0.6, top-k 20, top-p 0.95 | +0.7% | +1.0% | +2.6% |
+| Qwen3 + seed | +2.1% | +2.8% | +5.4% |
+| Qwen3 + presence 1.5 + repetition 1.05 | +1.4% | +2.6% | +10.6% |
+| Qwen3 + 5 logprobs | +1.7% | +2.9% | +5.8% |
+
+**The fused softmax kernel.** The `sampling_default` run, made before the kernel (fp32 copy,
+torch division and softmax, FlashInfer's fused top-k/top-p with k = V), gave at B=64:
+temperature +5.9%, top-p +8.9%, min-p +11.2%.
+
+**Structured output** (`benchmarks/structured_bench.py`, JSON schema with a long free-text
+field, T 1.0, seeds; decode step vs unconstrained):
+
+| C | free | json with overlap | json without overlap (fill after the forward pass) |
+|---|---|---|---|
+| 1 | 10.15 ms | 10.21 ms (+0.6%) | 10.42 ms (+2.6%) |
+| 16 | 10.95 ms | 11.15 ms (+1.8%) | 11.82 ms (+7.9%) |
+| 64 | 12.62 ms | 13.57 ms (+7.6%) | 15.53 ms (+23.1%) |
+
+**Serving** (`benchmarks/serving_bench.py`, closed loop, 128 output tokens, same prompts as
+phase 3):
+
+| C | phase 3 greedy | phase 4 greedy | Qwen3 sampling | greedy + 20 logprobs | greedy + detokenization + stop search |
+|---|---|---|---|---|---|
+| 1 | 97.4 tok/s, ITL p50 10.12 ms | 97.2, 10.13 ms | 96.3 (-1.1%), 10.22 ms | 96.0, 10.25 ms | 97.1, 10.14 ms |
+| 4 | 354.9 | | 350.7 (-1.2%) | | |
+| 16 | 1041.9 | | 1029.9 (-1.2%) | | |
+| 64 | 1782.1, ITL p50 17.64 ms | 1779.9, 17.68 ms | 1755.7 (-1.5%), 17.96 ms | 1719.7 (-3.4%), 18.19 ms | 1775.9, 17.73 ms |
+
+**Sampler kernels at B=64 on real logits** (`scripts/profile_sampling.py`, nsys, median of 50
+calls):
+
+| mode | GPU µs | kernels (µs) |
+|---|---|---|
+| greedy | 29 | argmax 29 |
+| temperature 0.7 | 207 | fused softmax 177, inverse CDF 29 |
+| top-p 0.9 | 284 | fused softmax 194, FlashInfer top-p 90 |
+| min-p 0.05 | 220 | fused softmax 189, inverse CDF 29 |
+| Qwen3 | 241 | torch.topk 211, elementwise 10 |
+| Qwen3 seeded | 585 | topk 227, seeded race 199, argmax 72, gather 63 |
+| Qwen3 + penalties | 1260 | fp32 topk 700, penalty kernel 370, fp32 copy 117 |
+| Qwen3 + 5 logprobs | 509 | topk 438 (sampler + logprobs), logsumexp+rank 36 |
+
+**Kernel time of the building blocks, R=64:**
+
+| block | µs |
+|---|---|
+| logprobs, N=0 | 1067 (fp32 log_softmax) -> 37 (one-pass kernel) |
+| logprobs, N=20 | 1735 -> 254 |
+| penalty kernel | 340-358 (~127 MB moved, ~96% of roofline) |
+| grammar bitmask fill (CPU, 64 matchers, single thread) | ~45 (4 threads: 120) |
+| XGrammar mask apply (Triton, fp32) | 135 |
+
+Detokenization on the CPU: 0.94 µs per token, or 1.38 µs with 2 stop strings.
+
+### Phase 4 result (2026-12-19)
+
+| criterion (docs/phase-4-plan.md section 6) | target | measured |
+|---|---|---|
+| distributions | chi-square p > 1e-3, >= 100k draws | 9 unseeded + 9 seeded cases pass |
+| penalties | bit-exact vs HF | yes, over 6 steps x 14 requests |
+| logprobs | within 1e-5 | yes (fp64 reference) |
+| seeds | identical in any batch and after preemption (batch-invariant) | yes |
+| streaming / stop strings | joined == full text, no U+FFFD; every split | yes |
+| structured output | 100% of >= 200 at T 1.0 | 210/210 (+ 16-preemption run) |
+| greedy bs=1 | >= 97.7 tok/s | 100.3 tok/s |
+| top-k/top-p bs=1 / B=64 | <= 3% / <= 5% | +0.7% / +2.6% (Qwen3); top-p only +0.8% / +1.8% |
+| JSON ITL bs=1 | <= 10% | +0.6% |
+| peak VRAM | report | 5.91-5.99 GiB |

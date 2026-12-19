@@ -1,0 +1,197 @@
+{
+ "rows": [
+  {
+   "batch": 1,
+   "mode": "greedy",
+   "decode_step_ms": 9.966340992832556,
+   "tok_s": 100.3377268266423,
+   "vs_greedy": 0.0,
+   "decode_steps": 475
+  },
+  {
+   "batch": 1,
+   "mode": "temp_0.7",
+   "decode_step_ms": 10.03045600373298,
+   "tok_s": 99.69636471440934,
+   "vs_greedy": 0.006433154449213774,
+   "decode_steps": 475
+  },
+  {
+   "batch": 1,
+   "mode": "top_p_0.9",
+   "decode_step_ms": 10.037579981144518,
+   "tok_s": 99.62560715615605,
+   "vs_greedy": 0.007147958148651989,
+   "decode_steps": 475
+  },
+  {
+   "batch": 1,
+   "mode": "min_p_0.05",
+   "decode_step_ms": 10.047079005744308,
+   "tok_s": 99.53141598948918,
+   "vs_greedy": 0.008101068684065238,
+   "decode_steps": 475
+  },
+  {
+   "batch": 1,
+   "mode": "qwen3",
+   "decode_step_ms": 10.034019011072814,
+   "tok_s": 99.66096325873737,
+   "vs_greedy": 0.006790658506359515,
+   "decode_steps": 475
+  },
+  {
+   "batch": 1,
+   "mode": "qwen3_seeded",
+   "decode_step_ms": 10.176496987696737,
+   "tok_s": 98.26564103630041,
+   "vs_greedy": 0.021086574803663494,
+   "decode_steps": 475
+  },
+  {
+   "batch": 1,
+   "mode": "qwen3_penalties",
+   "decode_step_ms": 10.112382005900145,
+   "tok_s": 98.88866929834559,
+   "vs_greedy": 0.014653423274661792,
+   "decode_steps": 475
+  },
+  {
+   "batch": 1,
+   "mode": "qwen3_logprobs5",
+   "decode_step_ms": 10.150376008823514,
+   "tok_s": 98.51851784906495,
+   "vs_greedy": 0.018465655161037375,
+   "decode_steps": 475
+  },
+  {
+   "batch": 16,
+   "mode": "greedy",
+   "decode_step_ms": 10.659735009539872,
+   "tok_s": 1500.9753981389674,
+   "vs_greedy": 0.0,
+   "decode_steps": 475
+  },
+  {
+   "batch": 16,
+   "mode": "temp_0.7",
+   "decode_step_ms": 10.780840995721519,
+   "tok_s": 1484.1142733066702,
+   "vs_greedy": 0.011361069114125488,
+   "decode_steps": 475
+  },
+  {
+   "batch": 16,
+   "mode": "top_p_0.9",
+   "decode_step_ms": 10.803400014992803,
+   "tok_s": 1481.0152338889081,
+   "vs_greedy": 0.013477352422396782,
+   "decode_steps": 475
+  },
+  {
+   "batch": 16,
+   "mode": "min_p_0.05",
+   "decode_step_ms": 10.856829991098493,
+   "tok_s": 1473.726678332293,
+   "vs_greedy": 0.018489669901008865,
+   "decode_steps": 475
+  },
+  {
+   "batch": 16,
+   "mode": "qwen3",
+   "decode_step_ms": 10.768968000775203,
+   "tok_s": 1485.750537920462,
+   "vs_greedy": 0.010247252031835075,
+   "decode_steps": 475
+  },
+  {
+   "batch": 16,
+   "mode": "qwen3_seeded",
+   "decode_step_ms": 10.944690991891548,
+   "tok_s": 1461.896001618841,
+   "vs_greedy": 0.026731994941399106,
+   "decode_steps": 475
+  },
+  {
+   "batch": 16,
+   "mode": "qwen3_penalties",
+   "decode_step_ms": 10.93400499667041,
+   "tok_s": 1463.3247382704023,
+   "vs_greedy": 0.02572953144567669,
+   "decode_steps": 475
+  },
+  {
+   "batch": 16,
+   "mode": "qwen3_logprobs5",
+   "decode_step_ms": 10.967250011162832,
+   "tok_s": 1458.8889633877834,
+   "vs_greedy": 0.0288482782496704,
+   "decode_steps": 475
+  },
+  {
+   "batch": 64,
+   "mode": "greedy",
+   "decode_step_ms": 12.118946993723512,
+   "tok_s": 5280.9868739541525,
+   "vs_greedy": 0.0,
+   "decode_steps": 475
+  },
+  {
+   "batch": 64,
+   "mode": "temp_0.7",
+   "decode_step_ms": 12.839648989029229,
+   "tok_s": 4984.559940437972,
+   "vs_greedy": 0.05946902776940721,
+   "decode_steps": 475
+  },
+  {
+   "batch": 64,
+   "mode": "top_p_0.9",
+   "decode_step_ms": 13.19703200715594,
+   "tok_s": 4849.575265506421,
+   "vs_greedy": 0.08895863757723976,
+   "decode_steps": 475
+  },
+  {
+   "batch": 64,
+   "mode": "min_p_0.05",
+   "decode_step_ms": 13.477239001076669,
+   "tok_s": 4748.747128019854,
+   "vs_greedy": 0.1120800353410758,
+   "decode_steps": 475
+  },
+  {
+   "batch": 64,
+   "mode": "qwen3",
+   "decode_step_ms": 12.454958981834352,
+   "tok_s": 5138.515517662038,
+   "vs_greedy": 0.0277261702922591,
+   "decode_steps": 475
+  },
+  {
+   "batch": 64,
+   "mode": "qwen3_seeded",
+   "decode_step_ms": 12.722104991553351,
+   "tok_s": 5030.6140408754545,
+   "vs_greedy": 0.04976983546031022,
+   "decode_steps": 475
+  },
+  {
+   "batch": 64,
+   "mode": "qwen3_penalties",
+   "decode_step_ms": 13.3228880004026,
+   "tok_s": 4803.763267999101,
+   "vs_greedy": 0.09934369770761586,
+   "decode_steps": 475
+  },
+  {
+   "batch": 64,
+   "mode": "qwen3_logprobs5",
+   "decode_step_ms": 12.783844984369352,
+   "tok_s": 5006.318527661435,
+   "vs_greedy": 0.05486433689248704,
+   "decode_steps": 475
+  }
+ ],
+ "peak_vram_gib": 6.040724277496338
+}

@@ -501,3 +501,35 @@ Full suite: 354 passed. Speed unchanged: bs=1 99.7 tok/s, bs=64 4974 tok/s (gree
     - The criterion (JSON ITL within 10%) holds at every C, and the overlap saves 2-15 points.
     - Open: the rest at C=64 is the fp32 logits copy, the mask, and accept_token per row on
       the CPU.
+- 2026-12-19, sub-step 7 (benchmarks, profile, docs):
+  - **First `benchmarks/sampling_bench.py` run** (engine, CUDA graphs), B=64 vs greedy:
+    - Qwen3 settings +2.8%: within the 5% criterion.
+    - Top-p without top-k +8.9%: over the criterion. Temperature only +5.9%, min-p +11.2%.
+  - **Cause, from the profiler at R=64.**
+    - The full path's preparation took three torch kernels: an fp32 copy (146 µs), x / T
+      (244 µs) and softmax (~360 µs).
+    - FlashInfer's fused call also ran a radix top-k mask for k = V (257 µs).
+  - **Fix (delegated "most correct" choice).**
+    - One Triton kernel, `qengine/kernels/softmax.py`: temperature softmax with the min-p cut,
+      producing renormalized fp32 probabilities.
+    - Then `top_p_sampling_from_probs` when no row has top-k, otherwise
+      `top_k_top_p_sampling_from_probs`.
+    - New B=64 numbers: temperature only +1.5%, top-p +1.8%, min-p +1.7%. The criterion now
+      holds for every top-k/top-p mode.
+  - **Bug found by the existing structured test.**
+    - A block that is all -inf (grammar mask) made the online softmax compute
+      exp(-inf - -inf) = NaN.
+    - Guarded in the new kernel and in the logprobs kernel (shift by 0); new kernel tests cover
+      it.
+    - Mutants caught: no guard, no renormalization after min-p, min-p ignored.
+    - Test-design note: the "same kept set" check is made only where fp32 can represent the
+      probability. At T = 0.1 the fp64 reference has 1e-260 values that are 0 in fp32.
+  - **Profile and serving.**
+    - nsys view of the sampler: `scripts/profile_sampling.py`.
+    - Serving with Qwen3 sampling: -1.1% to -1.5% vs phase 3 greedy at C = 1..64.
+  - **Open items** are carried to `docs/phase-4.md`:
+    - penalties at B=64 (fp32 topk);
+    - seeded path extras;
+    - the duplicate topk for logprobs;
+    - CPU accept_token;
+    - synchronous grammar compile.

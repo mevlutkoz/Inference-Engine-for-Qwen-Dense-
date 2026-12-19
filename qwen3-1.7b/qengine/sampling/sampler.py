@@ -23,15 +23,16 @@ Two ways to run the filters and the draw, chosen per batch:
                  * top-p is applied after top-k (top-k first, as in vLLM and FlashInfer),
                    i.e. on the k survivors, renormalized.
 
-  full path    otherwise (no top-k, or k > TOPK_PATH_MAX): fp32 copy of the rows,
-               temperature, then
-                 * top-k / top-p without min-p: FlashInfer's fused sort-free kernel. It draws a
-                   candidate by inverse CDF over the unsorted row, checks it against a pivot
-                   with one parallel reduction ("is the mass of more likely tokens already
-                   >= top_p?"), and redraws above the pivot if it fails. A few reductions
-                   replace a full sort of 151,936 values;
-                 * otherwise: softmax here, min-p mask, FlashInfer inverse-CDF sampling over
-                   the probabilities (see the comment there on why not noise-based draws).
+  full path    otherwise (no top-k, or k > TOPK_PATH_MAX): one Triton kernel turns the
+               rows into fp32 probabilities with temperature and the min-p cut
+               (qengine/kernels/softmax.py), then FlashInfer samples from them:
+                 * with top-k / top-p: its sort-free kernels. They draw a candidate by inverse
+                   CDF over the unsorted row, check it against a pivot with one parallel
+                   reduction ("is the mass of more likely tokens already >= top_p?"), and
+                   redraw above the pivot if it fails. A few reductions replace a full sort of
+                   151,936 values;
+                 * otherwise: plain inverse-CDF sampling (see _sample_full on why not
+                   noise-based draws).
 
   seeded rows  rows with SamplingParams.seed: thresholds in logit space and a race whose noise
                is keyed by (seed, output index), in our Triton kernel
@@ -48,6 +49,7 @@ import torch
 
 from qengine.kernels.penalties import apply_penalties
 from qengine.kernels.seeded_sampling import philox_key, seeded_sample
+from qengine.kernels.softmax import temperature_softmax
 from qengine.sampling.params import SamplingParams
 
 # Largest top_k served by the top-k path. torch.topk's cost hardly depends on k (radix select:
@@ -269,8 +271,8 @@ class Sampler:
         if topk_path:
             tokens = self._sample_top_k(logits, k_max, temperature, top_k, top_p, min_p, any_min_p, any_top_p)
         else:
-            any_filter = any_top_p or any(0 < p.top_k < V for p in sampling)
-            tokens = self._sample_full(logits, temperature, top_k, top_p, min_p, any_min_p, any_filter)
+            any_top_k = any(0 < p.top_k < V for p in sampling)
+            tokens = self._sample_full(logits, temperature, top_k, top_p, min_p, any_top_k, any_top_p)
         if len(sampling) < R:
             tokens = torch.where(greedy, logits.argmax(dim=-1), tokens)
         return tokens
@@ -293,32 +295,29 @@ class Sampler:
         local = fis.sampling_from_probs(probs, generator=self.generator).long()
         return idx.gather(1, local.unsqueeze(1)).squeeze(1)
 
-    def _sample_full(self, logits, temperature, top_k, top_p, min_p, any_min_p, any_filter):
-        # fp32 before anything else: bf16 has 8 bits of mantissa, so x / T and the softmax that
-        # follows would lose the differences between close logits. A copy: the in-place ops
-        # below must not touch the caller's logits.
-        x = logits.to(torch.float32, copy=True)
-        x.div_(temperature.unsqueeze(1))
-        if any_min_p or not any_filter:
-            # Probabilities computed here, then inverse-CDF sampling over them. Not the
-            # noise-based draws (FlashInfer's sampling_from_logits, or argmax(p / Exp(1)) with
-            # torch's exponential_ as vLLM's random_sample does): fp32 noise is built from a
-            # 24-bit uniform, so its smallest Exp(1) value is 2^-24 = 6e-8 (measured over 1e8
-            # draws). A token with p < ~6e-8 x p_max then almost never wins, and a 150k-token
-            # tail of such tokens loses most of its mass (tests/test_sampler.py,
-            # temperature_0.7: 148 expected tail draws, 36-42 drawn by sampling_from_logits).
-            probs = torch.softmax(x, dim=-1)
-            if any_min_p:
-                threshold = min_p.unsqueeze(1) * probs.amax(dim=-1, keepdim=True)
-                probs.masked_fill_(probs < threshold, 0.0)
-                probs.div_(probs.sum(dim=-1, keepdim=True))  # top-p below is relative to the kept mass
-            if any_filter:
-                tokens = fis.top_k_top_p_sampling_from_probs(probs, top_k, top_p, generator=self.generator)
-            else:
-                tokens = fis.sampling_from_probs(probs, generator=self.generator)
+    def _sample_full(self, logits, temperature, top_k, top_p, min_p, any_top_k, any_top_p):
+        # One kernel: logits (bf16, or the fp32 penalized copy) -> x / T -> softmax -> min-p
+        # cut, renormalized fp32 probabilities (qengine/kernels/softmax.py). It replaces an fp32
+        # copy, a division and torch.softmax (three full [R, V] passes; 820 -> ~300 µs kernel
+        # time at R = 64 for temperature-only sampling, measured). fp32, because bf16 has 8 bits
+        # of mantissa: x / T and the softmax would lose the differences between close logits.
+        probs = temperature_softmax(logits, temperature, min_p)
+        # Then inverse-CDF sampling over the probabilities, not a noise-based draw
+        # (FlashInfer's sampling_from_logits, or argmax(p / Exp(1)) with torch's exponential_ as
+        # vLLM's random_sample does): fp32 noise is built from a 24-bit uniform, so its smallest
+        # Exp(1) value is 2^-24 = 6e-8 (measured over 1e8 draws). A token with p < ~6e-8 x p_max
+        # then almost never wins, and a 150k-token tail of such tokens loses most of its mass
+        # (tests/test_sampler.py, temperature_0.7: 148 expected tail draws, 36-42 drawn by
+        # sampling_from_logits).
+        if any_top_k:
+            # Sort-free: draw by inverse CDF, check the draw against a pivot with one parallel
+            # reduction, redraw above the pivot if it fails (top_p 0.999 keeps a 150k-token
+            # tail: test case "top_p_0.999").
+            tokens = fis.top_k_top_p_sampling_from_probs(probs, top_k, top_p, generator=self.generator)
+        elif any_top_p:
+            # The same rejection scheme without the top-k part: the fused top-k/top-p call ran a
+            # radix top-k mask even for k = V (257 µs at R = 64, measured).
+            tokens = fis.top_p_sampling_from_probs(probs, top_p, generator=self.generator)
         else:
-            # Fused: softmax, top-k, top-p and the draw in one sort-free kernel family
-            # (checked on a wide nucleus too: top_p 0.999 keeps a 150k-token tail, test case
-            # "top_p_0.999").
-            tokens = fis.top_k_top_p_sampling_from_logits(x, top_k, top_p, generator=self.generator)
+            tokens = fis.sampling_from_probs(probs, generator=self.generator)
         return tokens.long()  # FlashInfer returns int32; argmax and the engine use int64

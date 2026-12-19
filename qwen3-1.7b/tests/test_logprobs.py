@@ -90,6 +90,8 @@ def test_extreme_rows(dtype):
     rows[1, 17] = 120.0                      # all other tokens have logprob ~ -120
     rows[2] = 0.25                           # flat: ties everywhere
     rows[3] = rows[3] - 80.0                 # far from 0
+    rows[0, :8192] = -1e30                   # leading blocks far below (no -inf in raw logits,
+                                             # but the online max must survive them)
     logits = rows.to("cuda", dtype)
     tokens = torch.tensor([3, 5, 99, 7], device="cuda")
     params = [SamplingParams(logprobs=4)] * 4

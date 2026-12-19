@@ -1,6 +1,6 @@
 """Serving benchmark at a fixed concurrency (phase 3, sub-step 7).
 
-    uv run python benchmarks/serving_bench.py [--batch-invariant] [--label NAME] [--logprobs N] [--text]
+    uv run python benchmarks/serving_bench.py [--batch-invariant] [--label NAME] [--logprobs N] [--text] [--sampling qwen3]
 
 A closed loop: C requests are in flight at all times; when one finishes, the next waiting one
 is added (like C users who each send a new request as soon as the previous answer is done).
@@ -104,6 +104,8 @@ def main():
     ap.add_argument("--batch-invariant", action="store_true")
     ap.add_argument("--label", default=None)
     ap.add_argument("--logprobs", type=int, default=None, help="phase 4: every request asks for N logprobs")
+    ap.add_argument("--sampling", choices=["greedy", "qwen3"], default="greedy",
+                    help="phase 4: qwen3 = temperature 0.6, top-k 20, top-p 0.95 (Qwen3's recommended settings)")
     ap.add_argument("--text", action="store_true",
                     help="phase 4: engine with a tokenizer (detokenization) and a stop string that never matches")
     ap.add_argument("--max-batched-tokens", type=int, default=2048, help="token budget per step")
@@ -125,7 +127,8 @@ def main():
     rows = []
     for C in map(int, args.concurrency.split(",")):
         n = max(8, 4 * C)
-        params = SamplingParams(max_new_tokens=NEW, ignore_eos=True, logprobs=args.logprobs,
+        sampling = dict(temperature=0.6, top_k=20, top_p=0.95) if args.sampling == "qwen3" else {}
+        params = SamplingParams(max_new_tokens=NEW, ignore_eos=True, logprobs=args.logprobs, **sampling,
                                 stop=["@@never@@ </answer>"] if args.text else [])
         run(eng, make_prompts(tok, n, seed=1000 + C), C, params)  # warmup (other prompts)
         torch.cuda.reset_peak_memory_stats()

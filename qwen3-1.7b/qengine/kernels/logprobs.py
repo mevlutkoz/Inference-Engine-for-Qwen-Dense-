@@ -37,8 +37,10 @@ def _lse_rank_kernel(x_ptr, stride_x, tok_ptr, lse_ptr, rank_ptr, V, BLOCK: tl.c
         offs = start + tl.arange(0, BLOCK)
         x = tl.load(base + offs, mask=offs < V, other=float("-inf")).to(tl.float32)
         m_new = tl.maximum(m, tl.max(x, axis=0))
-        # exp(-inf - finite) = 0: the first block and the masked lanes add nothing.
-        s = s * tl.exp(m - m_new) + tl.sum(tl.exp(x - m_new), axis=0)
+        # A block that is all -inf (masked tokens) leaves m_new = -inf, and exp(-inf - -inf) is
+        # NaN: shift by 0 instead. The terms are exp(-inf) = 0 either way.
+        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+        s = s * tl.exp(m - m_safe) + tl.sum(tl.exp(x - m_safe), axis=0)
         m = m_new
         cnt += tl.sum((x > x_t).to(tl.int32), axis=0)
     tl.store(lse_ptr + row, m + tl.log(s))
