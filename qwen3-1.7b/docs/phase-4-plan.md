@@ -368,3 +368,45 @@ Full suite: 354 passed. Speed unchanged: bs=1 99.7 tok/s, bs=64 4974 tok/s (gree
   and `cmp` it. This was done for every sub-step.
 - **Penalty exactness.** The reciprocal of rep comes from the host in double, and the kernel
   runs with `enable_fp_fusion=False`.
+- 2026-12-19, sub-step 4 (logprobs):
+  - **No [R, V] log_softmax matrix.**
+    - logprob = x_t - logsumexp(x), rank = 1 + #{x_i > x_t} (log_softmax keeps the order).
+    - Our Triton kernel `qengine/kernels/logprobs.py` reads each bf16 row once with an online
+      logsumexp and counts the rank in the same pass; top-N is torch.topk on the raw logits.
+    - The first version (fp32 log_softmax, then gather, compare, topk) took 1.37 ms of kernel
+      time at R=64 even for N=0. That run was measured on battery, so it is only indicative.
+  - **API.** `SamplingParams.logprobs: int | None` (0..20); bools are rejected. The results
+    land on `Request.logprobs`: one TokenLogprob(token_id, logprob, rank, top) per output
+    token. Preemption keeps them, because recompute adds no entries.
+  - **Tests.**
+    - fp64 reference within 1e-5 for mixed batches (rows that do not ask get nothing).
+    - Ranks: argmax, mid-rank and the last token.
+    - Extreme rows: max in the last partial block, peaked, flat, shifted by -80; bf16 and fp32.
+    - Raw mode ignores the sampling settings.
+    - Engine: equal to the step's kept raw logits; greedy rank 1; logprobs change no token;
+      identical under preemption.
+    - Mutants caught: rank >=, bf16 softmax, row mix-up, unsorted top, no rescale, padding 0.
+  - **Cost** (AC power; kernel time is the median of 5 interleaved A/B rounds).
+
+    | R, N | old: fp32 log_softmax | new kernel + topk |
+    |---|---|---|
+    | 1, 0 | 36 µs | 29 µs |
+    | 1, 20 | 78 µs | 60 µs |
+    | 64, 0 | 1067 µs | 37 µs |
+    | 64, 20 | 1735 µs | 254 µs (mostly torch.topk) |
+
+    - The 37 µs at R=64 reads 19.4 MB at an effective 523 GB/s, above the DRAM roofline
+      (370 GB/s): the logits are hot in L2.
+  - **End to end** (`serving_bench.py --logprobs N`, every request asks).
+
+    | C | without logprobs | N = 20 |
+    |---|---|---|
+    | 1 | 97.2 tok/s, ITL p50 10.13 ms (phase 3: 97.4) | 96.0 tok/s (-1.2%), ITL p50 10.25 ms |
+    | 64 | 1779.9 tok/s, ITL p50 17.68 ms (phase 3: 1782.1) | 1719.7 tok/s (-3.4%), ITL p50 18.19 ms |
+
+    - Requests that do not ask pay nothing.
+    - Open: building 64 x 20 Python tuples per step in `to_host` is part of the ~0.5 ms at
+      C=64.
+    - A scratch script driving `LLMEngine.generate` directly measured 79 tok/s at bs=1. That
+      was a property of the script's setup; the phase-3 benchmark re-run today gives 97.2 tok/s,
+      so there is no regression.

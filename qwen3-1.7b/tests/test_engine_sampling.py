@@ -133,3 +133,47 @@ def test_min_tokens_delays_eos(setup):
     assert not set(forced.output_ids[:20]) & set(tok.eos_token_ids)
     print(f"\n{len(short.output_ids)} tokens: {tok.decode(short.output_ids)!r}\n"
           f"min_tokens=20 -> {len(forced.output_ids)} tokens ({forced.finish_reason})")
+
+
+def test_logprobs_in_engine_match_the_raw_logits(setup):
+    """Engine logprobs = log_softmax of the step's raw logits (kept with keep_logits), aligned
+    with output_ids, through chunked prefill, mixed batches and preemption."""
+    tok, eng, prompts, model = setup
+    names = GREEDY + SAMPLED
+    ps = {n: SamplingParams(max_new_tokens=NEW, ignore_eos=True, keep_logits=True,
+                            logprobs=[None, 0, 5, 20][i % 4],
+                            **({"temperature": 0.8, "top_k": 20, "seed": i, "repetition_penalty": 1.2}
+                               if i % 2 else {}))
+          for i, n in enumerate(names)}
+    reqs = eng.generate([prompts[n] for n in names], [ps[n] for n in names])
+    for n, r in zip(names, reqs):
+        if ps[n].logprobs is None:
+            assert r.logprobs is None
+            continue
+        assert len(r.logprobs) == len(r.output_ids) == len(r.step_logits)
+        for t, e, lg in zip(r.output_ids, r.logprobs, r.step_logits):
+            ref = torch.log_softmax(lg.double(), dim=-1)
+            assert e.token_id == t
+            assert abs(e.logprob - ref[t].item()) <= 1e-5
+            assert e.rank == int((ref > ref[t]).sum()) + 1
+            assert len(e.top) == ps[n].logprobs
+            for tt, lp in e.top:
+                assert abs(lp - ref[tt].item()) <= 1e-5
+            if ps[n].greedy:
+                assert e.rank == 1
+    # Asking for logprobs changes no token (seeded rows: identical alone and in the mix).
+    off = {n: SamplingParams(**{**ps[n].__dict__, "logprobs": None, "keep_logits": False}) for n in names}
+    assert [r.output_ids for r in eng.generate([prompts[n] for n in names], [off[n] for n in names])] == \
+        [r.output_ids for r in reqs]
+    # Preemption: generated tokens keep their entries, recompute adds none.
+    small = LLMEngine(model, tok.eos_token_ids, num_blocks=1 + 80, max_batched_tokens=512,
+                      enable_prefix_caching=False)
+    stressed = small.generate([prompts[n] for n in names], [ps[n] for n in names])
+    assert small.scheduler.num_preemptions > 0
+    del small
+    for n, a, b in zip(names, reqs, stressed):
+        if ps[n].logprobs is not None:
+            assert b.output_ids == a.output_ids and len(b.logprobs) == len(b.output_ids), n
+            assert [e.rank for e in b.logprobs] == [e.rank for e in a.logprobs], n
+    r = reqs[names.index("haiku")]
+    print("\n" + " ".join(f"{tok.decode([e.token_id])!r}:{e.logprob:.2f}(r{e.rank})" for e in r.logprobs[:6]))

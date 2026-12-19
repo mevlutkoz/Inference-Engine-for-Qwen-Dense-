@@ -1,6 +1,6 @@
 """Serving benchmark at a fixed concurrency (phase 3, sub-step 7).
 
-    uv run python benchmarks/serving_bench.py [--batch-invariant] [--label NAME]
+    uv run python benchmarks/serving_bench.py [--batch-invariant] [--label NAME] [--logprobs N]
 
 A closed loop: C requests are in flight at all times; when one finishes, the next waiting one
 is added (like C users who each send a new request as soon as the previous answer is done).
@@ -62,9 +62,9 @@ def make_prompts(tok, n, seed):
     return out
 
 
-def run(eng, prompts, C):
+def run(eng, prompts, C, params=None):
     """Closed loop at concurrency C. Returns wall time, per-request TTFTs, all ITL gaps."""
-    params = SamplingParams(max_new_tokens=NEW, ignore_eos=True)
+    params = params or SamplingParams(max_new_tokens=NEW, ignore_eos=True)
     queue = list(prompts)
     live = {}  # request -> [add time, token timestamps]
     done = []
@@ -103,6 +103,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--batch-invariant", action="store_true")
     ap.add_argument("--label", default=None)
+    ap.add_argument("--logprobs", type=int, default=None, help="phase 4: every request asks for N logprobs")
     ap.add_argument("--max-batched-tokens", type=int, default=2048, help="token budget per step")
     ap.add_argument("--concurrency", default=",".join(map(str, CONCURRENCY)))
     args = ap.parse_args()
@@ -121,12 +122,13 @@ def main():
     rows = []
     for C in map(int, args.concurrency.split(",")):
         n = max(8, 4 * C)
-        run(eng, make_prompts(tok, n, seed=1000 + C), C)  # warmup (other prompts)
+        params = SamplingParams(max_new_tokens=NEW, ignore_eos=True, logprobs=args.logprobs)
+        run(eng, make_prompts(tok, n, seed=1000 + C), C, params)  # warmup (other prompts)
         torch.cuda.reset_peak_memory_stats()
         walls, tputs, ttft, itl, steps = [], [], [], [], []
         for i in range(RUNS):
             prompts = make_prompts(tok, n, seed=C * 10 + i)
-            wall, t, g, ntok, ctx, st = run(eng, prompts, C)
+            wall, t, g, ntok, ctx, st = run(eng, prompts, C, params)
             steps += st
             walls.append(wall)
             tputs.append(ntok / wall)

@@ -42,6 +42,9 @@ class SamplingParams:
     presence_penalty: float = 0.0
     # Stop tokens (EOS) are forbidden until this many tokens have been generated.
     min_tokens: int = 0
+    # Return log-probabilities: None = off; N = the sampled token's raw logprob and rank plus the
+    # N most likely tokens (0 <= N <= 20). See qengine/sampling/logprobs.py.
+    logprobs: int | None = None
     keep_logits: bool = False  # tests: keep each sampled step's logits (fp32, CPU)
 
     def __post_init__(self):
@@ -62,6 +65,8 @@ class SamplingParams:
                 raise ValueError(f"{name} must be in [-2, 2], got {getattr(self, name)}")
         if not 0 <= self.min_tokens <= self.max_new_tokens:
             raise ValueError(f"min_tokens must be in [0, max_new_tokens], got {self.min_tokens}")
+        if self.logprobs is not None and not (type(self.logprobs) is int and 0 <= self.logprobs <= 20):
+            raise ValueError(f"logprobs must be None or an int in [0, 20], got {self.logprobs!r}")
         if self.seed is not None and not (isinstance(self.seed, int) and 0 <= self.seed < 2**64):
             raise ValueError(f"seed must be an int in [0, 2^64), got {self.seed!r}")
 

@@ -1,0 +1,37 @@
+{
+ "kv_blocks": 1313,
+ "max_batched_tokens": 2048,
+ "batch_invariant": false,
+ "rows": [
+  {
+   "concurrency": 64,
+   "requests": 256,
+   "throughput_tok_s": 1719.70914359437,
+   "runs_tok_s": [
+    1720.0704524684784,
+    1729.618436034293,
+    1655.2103761695903,
+    1719.70914359437,
+    1707.540092813421
+   ],
+   "ttft_p50_ms": 716.0051839891821,
+   "ttft_p99_ms": 3246.1330960213672,
+   "itl_p50_ms": 18.188588990597054,
+   "itl_p99_ms": 185.09878899203613,
+   "avg_context": 360.26171875,
+   "ceiling_tok_s": 3893.1852473217123,
+   "pct_of_ceiling": 0.4417229169296352,
+   "peak_gib": 5.9666829109191895,
+   "preemptions": 383,
+   "steps": {
+    "decode_only": 2887,
+    "with_prefill": 362,
+    "time_share_with_prefill": 0.46468705535805566,
+    "decode_only_step_ms_median": 18.08172999881208,
+    "with_prefill_step_ms_median": 169.28662550344598,
+    "prefill_tokens_per_run": 95009.6,
+    "decode_tokens_per_run": 32447.8
+   }
+  }
+ ]
+}

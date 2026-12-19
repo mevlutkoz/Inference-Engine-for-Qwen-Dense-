@@ -50,6 +50,9 @@ class Request:
         self.finish_reason: str | None = None  # "eos" | "length" | "max_model_len"
         self.num_preemptions = 0
         self.step_logits: list[torch.Tensor] = []
+        # One TokenLogprob per output token when params.logprobs is set (phase 4). Preemption
+        # keeps generated tokens, so it keeps their logprobs too: only new tokens add entries.
+        self.logprobs: list | None = [] if params.logprobs is not None else None
         # Prefix caching: chained hashes of the FULL blocks of token_ids (computed lazily, at
         # most one new hash per 16 tokens), and how many of seq.blocks are registered as cached.
         self.block_hashes: list[bytes] = []

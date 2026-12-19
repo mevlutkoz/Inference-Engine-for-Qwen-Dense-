@@ -134,3 +134,7 @@ Every term is added the first time it is used. Turkish explanations are for the 
 | Repetition penalty | Logits of tokens already seen (prompt or output) are divided by the penalty if positive and multiplied if negative (CTRL/HF formula). | Daha önce geçmiş token'ların logit'ini bölüp/çarparak tekrarı azaltmak. | 4 |
 | Frequency / presence penalty | OpenAI's penalties on output tokens: subtract frequency x (times generated) and presence x (1 if generated at all). | Çıktıda kaç kez geçtiğine göre (frequency) ya da geçip geçmediğine göre (presence) logit'ten düşmek. | 4 |
 | min_tokens | Stop tokens are forbidden until the request has generated this many tokens. | Bu kadar token üretilene kadar EOS'u yasaklamak. | 4 |
+| Logprob | The natural log of a token's probability, log p; 0 means certain, -2.3 means 10%. Summing them scores a whole sequence. | Bir token'ın olasılığının logaritması; 0 = kesin, -2.3 = %10. | 4 |
+| Raw vs processed logprobs | Raw: log_softmax of the model's own logits; processed: of the logits after penalties, temperature and filters (what was actually sampled from). | Ham: modelin kendi dağılımı; işlenmiş: sampler'ın gerçekten çektiği dağılım. | 4 |
+| Logsumexp (LSE) | log(sum(exp(x_i))), computed stably as m + log(sum(exp(x_i - m))); log_softmax(x)_i = x_i - LSE(x). | Softmax'ın paydasının logaritması; logprob = logit - LSE. | 4 |
+| Rank (of a sampled token) | 1 + the number of tokens with a strictly higher probability; the argmax has rank 1. | Seçilen token'dan daha olası kaç token olduğu + 1. | 4 |

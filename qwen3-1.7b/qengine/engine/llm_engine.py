@@ -18,6 +18,7 @@ from qengine.cache.paged_kv_cache import PagedKVCache
 from qengine.engine.model_runner import ModelRunner, StepRequest
 from qengine.engine.request import Request, SamplingParams
 from qengine.engine.scheduler import Scheduler
+from qengine.sampling.logprobs import compute_logprobs, to_host
 from qengine.sampling.sampler import Sampler
 
 
@@ -136,9 +137,16 @@ class LLMEngine:
             reqs_s = [out.scheduled[i][0] for i in rows]
             # Output index of the token being sampled: the seeded noise is keyed by it, and it is
             # the same when a preempted request is recomputed.
-            tokens = self.sampler(sel, [r.params for r in reqs_s], [len(r.output_ids) for r in reqs_s], reqs_s)
-            for i, t in zip(rows, tokens.tolist()):  # the per-step sync: the host needs the tokens
+            ps = [r.params for r in reqs_s]
+            tokens = self.sampler(sel, ps, [len(r.output_ids) for r in reqs_s], reqs_s)
+            # Raw logprobs: from sel, the model's logits (the sampler never modifies them).
+            lg = compute_logprobs(sel, tokens, ps)
+            tok_list = tokens.tolist()  # the per-step sync: the host needs the tokens
+            for i, t in zip(rows, tok_list):
                 sampled[i] = t
+            if lg is not None:  # queued before the sync above, so these copies wait for nothing
+                for j, entry in to_host(lg, tok_list, ps).items():
+                    reqs_s[j].logprobs.append(entry)
             for j, i in enumerate(rows):
                 r = out.scheduled[i][0]
                 if r.params.keep_logits:
