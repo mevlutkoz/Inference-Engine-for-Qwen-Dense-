@@ -9,7 +9,7 @@ The API layer (phase 5) applies OpenAI's defaults (temperature 1.0) on top of th
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -42,6 +42,16 @@ class SamplingParams:
     presence_penalty: float = 0.0
     # Stop tokens (EOS) are forbidden until this many tokens have been generated.
     min_tokens: int = 0
+    # Stop strings: generation ends when the output TEXT contains one of them (finish_reason
+    # "stop"). The text is cut before it unless include_stop_str_in_output. Needs an engine with
+    # a tokenizer. A single string is accepted too.
+    stop: list[str] = field(default_factory=list)
+    include_stop_str_in_output: bool = False
+    # Extra token ids that end generation like EOS (finish_reason "stop"); also checked when
+    # ignore_eos is set, and masked by min_tokens like EOS.
+    stop_token_ids: list[int] = field(default_factory=list)
+    # Leave special tokens such as <|im_end|> out of the text (vLLM's default).
+    skip_special_tokens: bool = True
     # Return log-probabilities: None = off; N = the sampled token's raw logprob and rank plus the
     # N most likely tokens (0 <= N <= 20). See qengine/sampling/logprobs.py.
     logprobs: int | None = None
@@ -65,6 +75,14 @@ class SamplingParams:
                 raise ValueError(f"{name} must be in [-2, 2], got {getattr(self, name)}")
         if not 0 <= self.min_tokens <= self.max_new_tokens:
             raise ValueError(f"min_tokens must be in [0, max_new_tokens], got {self.min_tokens}")
+        if isinstance(self.stop, str):
+            self.stop = [self.stop]
+        self.stop = list(self.stop)
+        if not all(isinstance(s, str) and s for s in self.stop):
+            raise ValueError(f"stop must be non-empty strings, got {self.stop!r}")
+        self.stop_token_ids = list(self.stop_token_ids)
+        if not all(type(t) is int and t >= 0 for t in self.stop_token_ids):
+            raise ValueError(f"stop_token_ids must be non-negative ints, got {self.stop_token_ids!r}")
         if self.logprobs is not None and not (type(self.logprobs) is int and 0 <= self.logprobs <= 20):
             raise ValueError(f"logprobs must be None or an int in [0, 20], got {self.logprobs!r}")
         if self.seed is not None and not (isinstance(self.seed, int) and 0 <= self.seed < 2**64):

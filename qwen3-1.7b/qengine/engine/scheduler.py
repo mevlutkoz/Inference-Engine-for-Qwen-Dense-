@@ -151,13 +151,21 @@ class Scheduler:
             p = req.params
             if tok in req.eos_token_ids and not p.ignore_eos:
                 req.finish_reason = "eos"
+            elif tok in p.stop_token_ids:
+                req.finish_reason, req.stop_reason = "stop", tok
             elif len(req.output_ids) >= p.max_new_tokens:
                 req.finish_reason = "length"
             elif req.num_tokens >= self.max_model_len:
                 req.finish_reason = "max_model_len"
             if req.finish_reason is not None:
-                req.status = RequestStatus.FINISHED
-                req.seq.free(self.pool)
-                self.running.remove(req)
+                self.finish(req, req.finish_reason)
                 finished.append(req)
         return finished
+
+    def finish(self, req: Request, reason: str) -> None:
+        """End a running request now (also for a stop string found after update): its blocks
+        go back to the pool."""
+        req.finish_reason = reason
+        req.status = RequestStatus.FINISHED
+        req.seq.free(self.pool)
+        self.running.remove(req)

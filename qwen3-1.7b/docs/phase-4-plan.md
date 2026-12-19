@@ -410,3 +410,45 @@ Full suite: 354 passed. Speed unchanged: bs=1 99.7 tok/s, bs=64 4974 tok/s (gree
     - A scratch script driving `LLMEngine.generate` directly measured 79 tok/s at bs=1. That
       was a property of the script's setup; the phase-3 benchmark re-run today gives 97.2 tok/s,
       so there is no regression.
+- 2026-12-19, sub-step 5 (incremental detokenization, stop strings):
+  - **`qengine/tokenizer/detokenizer.py`: one IncrementalDetokenizer per request**, created only
+    when the engine has a tokenizer (`LLMEngine(..., tokenizer=tok)`); the engine stays
+    token-only otherwise.
+  - **No prompt priming.** The ByteLevel decoder is context-free (bytes concatenate). Tested:
+    decode(prompt + output) == decode(prompt) + streamed text.
+  - **Stop strings.**
+    - After each chunk, search only where a match could end inside it: from
+      len(text) - len(chunk) - len(stop) + 1.
+    - The earliest match wins (vLLM returns the first stop in list order that matches; the
+      earliest position is the more correct choice for several stops). Ties go to the first
+      listed.
+    - Stop strings are ignored until min_tokens tokens exist, like EOS. vLLM uses
+      <= min_tokens; we use the same bound as the EOS mask.
+  - **Streaming.** `next_chunk(finished)` holds back max(len(stop)) - 1 characters unless
+    include_stop_str_in_output.
+  - **Finishing a request.**
+    - `stop_token_ids` are checked on ids in Scheduler.update (also with ignore_eos) and are
+      masked by min_tokens.
+    - A stop string found after update finishes the request through the new
+      `Scheduler.finish`, so its blocks return at once. If the same token also hit
+      max_new_tokens, reason "stop" wins.
+    - The EOS or stop token's own text is left out unless include_stop_str_in_output (vLLM).
+    - New fields: `Request.text`, `Request.stop_reason`; `SamplingParams.stop`,
+      `stop_token_ids`, `include_stop_str_in_output`, `skip_special_tokens` (default True,
+      vLLM's default).
+  - **Tests.**
+    - Turkish, emoji and CJK texts in natural and byte-split tokenization: joined chunks ==
+      full decode, no U+FFFD.
+    - The prefix/read-offset reference gives the same text as DecodeStream after every token.
+    - 5 stops x every character split plus a byte split, with and without include: stops on
+      the completing token, and nothing shown is ever cut.
+    - Earliest wins, a cut inside one token, min_tokens, the stop-terminated token.
+    - Engine: stop string cuts the text and frees the blocks; stop_token_ids; min_tokens
+      masks them; streaming Turkish chunks with 3 requests in flight.
+    - Mutants caught: narrow search window, no hold-back, first-listed wins (needed a new
+      same-chunk case), stop-token text kept, engine not freeing blocks.
+  - **Cost.**
+    - CPU: 0.94 µs per token without stops, 1.38 µs with 2 stops.
+    - serving_bench --text, every request detokenized with a never-matching stop:
+      - C=1: 97.1 tok/s vs 97.2 tok/s, ITL p50 10.14 ms.
+      - C=64: 1775.9 tok/s vs 1779.9 tok/s (-0.2%), ITL p50 17.73 vs 17.68 ms.

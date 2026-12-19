@@ -1,6 +1,6 @@
 """Serving benchmark at a fixed concurrency (phase 3, sub-step 7).
 
-    uv run python benchmarks/serving_bench.py [--batch-invariant] [--label NAME] [--logprobs N]
+    uv run python benchmarks/serving_bench.py [--batch-invariant] [--label NAME] [--logprobs N] [--text]
 
 A closed loop: C requests are in flight at all times; when one finishes, the next waiting one
 is added (like C users who each send a new request as soon as the previous answer is done).
@@ -104,6 +104,8 @@ def main():
     ap.add_argument("--batch-invariant", action="store_true")
     ap.add_argument("--label", default=None)
     ap.add_argument("--logprobs", type=int, default=None, help="phase 4: every request asks for N logprobs")
+    ap.add_argument("--text", action="store_true",
+                    help="phase 4: engine with a tokenizer (detokenization) and a stop string that never matches")
     ap.add_argument("--max-batched-tokens", type=int, default=2048, help="token budget per step")
     ap.add_argument("--concurrency", default=",".join(map(str, CONCURRENCY)))
     args = ap.parse_args()
@@ -115,14 +117,16 @@ def main():
     model, _ = build_model(model_dir, "cuda", torch.bfloat16,
                            engine=EngineConfig(batch_invariant=args.batch_invariant))
     # profiled pool, max 64 seqs, decode graphs
-    eng = LLMEngine(model, tok.eos_token_ids, max_batched_tokens=args.max_batched_tokens)
+    eng = LLMEngine(model, tok.eos_token_ids, max_batched_tokens=args.max_batched_tokens,
+                    tokenizer=tok if args.text else None)
     bw = json.loads((ROOT / "benchmarks/results/bandwidth_balanced.json").read_text())["roofline_read_gbs"] * 1e9
     b = bytes_per_decode_token(model_dir)
     print(f"KV pool {eng.cache.pool.num_blocks} blocks ({eng.cache.pool.num_blocks * 16} positions)", flush=True)
     rows = []
     for C in map(int, args.concurrency.split(",")):
         n = max(8, 4 * C)
-        params = SamplingParams(max_new_tokens=NEW, ignore_eos=True, logprobs=args.logprobs)
+        params = SamplingParams(max_new_tokens=NEW, ignore_eos=True, logprobs=args.logprobs,
+                                stop=["@@never@@ </answer>"] if args.text else [])
         run(eng, make_prompts(tok, n, seed=1000 + C), C, params)  # warmup (other prompts)
         torch.cuda.reset_peak_memory_stats()
         walls, tputs, ttft, itl, steps = [], [], [], [], []

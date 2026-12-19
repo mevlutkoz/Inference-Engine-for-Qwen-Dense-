@@ -19,13 +19,14 @@ from qengine.engine.model_runner import ModelRunner, StepRequest
 from qengine.engine.request import Request, SamplingParams
 from qengine.engine.scheduler import Scheduler
 from qengine.sampling.logprobs import compute_logprobs, to_host
+from qengine.tokenizer.detokenizer import IncrementalDetokenizer
 from qengine.sampling.sampler import Sampler
 
 
 class LLMEngine:
     def __init__(self, model, eos_token_ids=frozenset(), num_blocks: int | None = None,
                  max_batched_tokens: int = 2048, max_num_seqs: int = 64, max_model_len: int | None = None,
-                 gpu_memory_utilization: float = 0.90, enable_prefix_caching: bool = True):
+                 gpu_memory_utilization: float = 0.90, enable_prefix_caching: bool = True, tokenizer=None):
         dtype = model.model.embed_tokens.weight.dtype
         dev = next(model.parameters()).device
         use_graphs = model.engine is not None and model.engine.cuda_graph
@@ -52,6 +53,9 @@ class LLMEngine:
         self.scheduler = Scheduler(self.cache.pool, max_batched_tokens, max_num_seqs, self.runner.max_model_len,
                                    enable_prefix_caching)
         self.eos_token_ids = frozenset(eos_token_ids)
+        # With a tokenizer every request gets an IncrementalDetokenizer: text, streaming chunks
+        # and stop strings. Without one, the engine is token-only (phases 1-3).
+        self.tokenizer = tokenizer
         self.sampler = Sampler(model.cfg.vocab_size, dev, max_num_seqs)
         self.num_steps = 0
 
@@ -113,6 +117,10 @@ class LLMEngine:
     def add_request(self, prompt_ids: list[int], params: SamplingParams | None = None,
                     request_id: str | None = None) -> Request:
         req = Request(prompt_ids, params or SamplingParams(), self.eos_token_ids, self.cache.block_size, request_id)
+        if self.tokenizer is not None:
+            req.detok = IncrementalDetokenizer(self.tokenizer, req.params)
+        elif req.params.stop:
+            raise ValueError("stop strings need an engine with a tokenizer")
         self.scheduler.add(req)
         return req
 
@@ -154,6 +162,19 @@ class LLMEngine:
         self.num_steps += 1
         self.last_step_tokens = [n for _, n in out.scheduled]  # for benchmarks: what this step ran
         finished = self.scheduler.update(out, sampled)
+        if self.tokenizer is not None:
+            done = set(map(id, finished))
+            for (r, _), t in zip(out.scheduled, sampled):
+                if t is None:
+                    continue  # a mid-prompt chunk: nothing sampled for it this step
+                stop = r.detok.update(t, stop_terminated=r.finish_reason in ("eos", "stop"))
+                if stop is not None:
+                    r.stop_reason = stop
+                    if id(r) in done:  # it hit max_new_tokens on the same token: the stop wins
+                        r.finish_reason = "stop"
+                    else:
+                        self.scheduler.finish(r, "stop")
+                        finished.append(r)
         for r in finished:
             self.sampler.release(r.request_id)  # its penalty slot, if it had one
         return finished

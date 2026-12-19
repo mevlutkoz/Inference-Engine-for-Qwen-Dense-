@@ -123,12 +123,13 @@ class Sampler:
             ix = torch.tensor([pen, slots], dtype=torch.int64, pin_memory=True)
             f, ix = f.to(self.device, non_blocking=True), ix.to(self.device, non_blocking=True)
             apply_penalties(x, ix[0], ix[1], self.counts, self.prompt_seen, f[0], f[1], f[2], f[3])
-        # min_tokens: stop tokens are impossible until enough tokens exist (ignore_eos requests
-        # have no stop tokens to forbid).
+        # min_tokens: stop tokens are impossible until enough tokens exist: EOS (unless
+        # ignore_eos) and the request's stop_token_ids.
         r_idx, t_idx = [], []
         for i, p in enumerate(params):
-            if steps[i] < p.min_tokens and not p.ignore_eos:
-                for t in requests[i].eos_token_ids:
+            if steps[i] < p.min_tokens:
+                stops = set(p.stop_token_ids) if p.ignore_eos else set(requests[i].eos_token_ids) | set(p.stop_token_ids)
+                for t in sorted(stops):
                     r_idx.append(i)
                     t_idx.append(t)
         if r_idx:

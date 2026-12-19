@@ -177,3 +177,69 @@ def test_logprobs_in_engine_match_the_raw_logits(setup):
             assert [e.rank for e in b.logprobs] == [e.rank for e in a.logprobs], n
     r = reqs[names.index("haiku")]
     print("\n" + " ".join(f"{tok.decode([e.token_id])!r}:{e.logprob:.2f}(r{e.rank})" for e in r.logprobs[:6]))
+
+
+@pytest.fixture(scope="module")
+def text_engine(setup):
+    """The same model behind an engine with a tokenizer (detokenization and stop strings)."""
+    tok, _, prompts, model = setup
+    eng = LLMEngine(model, tok.eos_token_ids, num_blocks=300, max_batched_tokens=256,
+                    enable_prefix_caching=False, tokenizer=tok)
+    yield tok, eng, prompts
+    del eng
+    gc.collect()
+
+
+def test_engine_stop_string_cuts_text_and_frees_blocks(text_engine):
+    tok, eng, prompts = text_engine
+    full = eng.generate([prompts["haiku"]], SamplingParams(max_new_tokens=NEW, ignore_eos=True))[0]
+    text = tok.decode(full.output_ids, skip_special_tokens=True)
+    assert full.text == text and full.finish_reason == "length"
+    stop = text[12:16]  # a piece from the middle of the answer
+    at = text.find(stop)
+    free_before = eng.cache.pool.num_free
+    r = eng.generate([prompts["haiku"]], SamplingParams(max_new_tokens=NEW, ignore_eos=True,
+                                                         stop=["@@never@@", stop]))[0]
+    first = next(i for i in range(1, NEW + 1) if stop in tok.decode(full.output_ids[:i], skip_special_tokens=True))
+    assert r.finish_reason == "stop" and r.stop_reason == stop
+    assert r.text == text[:at] and r.output_ids == full.output_ids[:first]
+    assert not eng.scheduler.running and eng.cache.pool.num_free == free_before  # blocks returned
+    print(f"\nfull: {text!r}\nstop {stop!r} -> {r.text!r} after {first} tokens")
+
+
+def test_engine_stop_token_ids_and_min_tokens(text_engine):
+    tok, eng, prompts = text_engine
+    full = eng.generate([prompts["chat_short"]], SamplingParams(max_new_tokens=NEW, ignore_eos=True))[0].output_ids
+    idx = 4
+    t = full[idx]
+    assert t not in full[:idx]  # guard: the first occurrence
+    r = eng.generate([prompts["chat_short"]], SamplingParams(max_new_tokens=NEW, ignore_eos=True,
+                                                              stop_token_ids=[t]))[0]
+    assert r.output_ids == full[:idx + 1] and r.finish_reason == "stop" and r.stop_reason == t
+    assert r.text == tok.decode(full[:idx], skip_special_tokens=True)  # the stop token's text is left out
+    m = eng.generate([prompts["chat_short"]], SamplingParams(max_new_tokens=NEW, ignore_eos=True,
+                                                              stop_token_ids=[t], min_tokens=idx + 3))[0]
+    assert t not in m.output_ids[:idx + 3] and len(m.output_ids) >= idx + 3
+
+
+def test_engine_streaming_turkish_chunks(text_engine):
+    """Chunks taken after every engine step (several requests in flight) join to the final
+    text, with no U+FFFD, for Turkish output."""
+    tok, eng, prompts = text_engine
+    msgs = ["Türkçe bir tekerleme yaz: şişe, çiçek, ığdır, öğüt, İzmir kelimeleri geçsin.",
+            "Bana 🌸 ve 🇹🇷 emojileriyle kısa bir cümle yaz."]
+    reqs = [eng.add_request(tok.encode_chat([{"role": "user", "content": m}], enable_thinking=False),
+                            SamplingParams(max_new_tokens=48, stop=["\n\n"]))
+            for m in msgs] + [eng.add_request(prompts["math"], SamplingParams(max_new_tokens=48))]
+    chunks = {id(r): [] for r in reqs}
+    while eng.has_unfinished():
+        eng.step()
+        for r in reqs:
+            chunks[id(r)].append(r.detok.next_chunk(finished=r.finish_reason is not None))
+    for r in reqs:
+        joined = "".join(chunks[id(r)])
+        assert joined == r.text and not any("�" in c for c in chunks[id(r)])
+        if r.finish_reason != "stop":
+            assert r.text == tok.decode(r.output_ids, skip_special_tokens=True)
+    assert any(set("şçğıöüİ") & set(r.text) for r in reqs)  # guard: Turkish letters were streamed
+    print("\n" + "\n".join(f"{r.finish_reason}: {r.text!r}" for r in reqs))
