@@ -11,7 +11,7 @@ Parameters, in three groups:
   min_tokens, ignore_eos, stop_token_ids, skip_special_tokens, include_stop_str_in_output,
   chat_template_kwargs (enable_thinking), structured_outputs (json / regex / grammar).
 - Not supported, refused with 400 instead of being silently ignored: logit_bias, echo,
-  best_of > 1, suffix, and (until sub-step 5) tools.
+  best_of > 1 and suffix.
 
 Defaults: a parameter the request leaves out takes the model's generation_config.json value
 (Qwen3: temperature 0.6, top_p 0.95, top_k 20), as vLLM does with --generation-config auto. A
@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from qengine.sampling.params import SamplingParams
 from qengine.server.reasoning import reasoning_structural_tag
+from qengine.server.tools import check_tools, tool_format
 
 MAX_TOP_LOGPROBS = 20
 
@@ -112,9 +113,17 @@ class ChatCompletionRequest(_SamplingFields):
     def _check_chat(self):
         if self.top_logprobs is not None and not self.logprobs:
             raise ValueError("top_logprobs needs logprobs=true")
-        if self.tools:
-            raise ValueError("tools are not supported yet")
+        _, choice = check_tools(self.tools, self.tool_choice, self.parallel_tool_calls)
+        if choice != "none" and (self.response_format is not None or self.structured_outputs is not None):
+            # Both are grammars over the same answer; combining them is not supported (yet).
+            raise ValueError("response_format / structured_outputs cannot be combined with tools "
+                             '(use tool_choice "none" or drop the format)')
         return self
+
+    def active_tools(self) -> tuple[list[dict], str]:
+        """(tools to show the model, normalized tool_choice). With "none" the model sees no tools."""
+        tools, choice = check_tools(self.tools, self.tool_choice, self.parallel_tool_calls)
+        return (tools if choice != "none" else []), choice
 
 
 class CompletionRequest(_SamplingFields):
@@ -194,7 +203,14 @@ def to_sampling_params(req: ChatCompletionRequest | CompletionRequest, defaults:
         if isinstance(json_schema, str):
             json_schema = json.loads(json_schema)
     structural_tag = None
-    if reasoning_state != "closed" and (json_schema is not None or regex is not None or grammar is not None):
+    tools, choice = req.active_tools() if isinstance(req, ChatCompletionRequest) else ([], "none")
+    if tools:
+        # Tool calls are enforced by a grammar (see qengine/server/tools.py); with thinking on,
+        # the reasoning part comes first, as for a response format.
+        fmt = tool_format(tools, choice, req.parallel_tool_calls)
+        structural_tag = (reasoning_structural_tag(fmt, reasoning_state) if reasoning_state != "closed"
+                          else {"type": "structural_tag", "format": fmt})
+    elif reasoning_state != "closed" and (json_schema is not None or regex is not None or grammar is not None):
         if json_schema is not None:
             fmt = {"type": "json_schema", "json_schema": json_schema}
         elif regex is not None:

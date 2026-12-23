@@ -44,6 +44,7 @@ from qengine.engine.core_client import EngineDeadError
 from qengine.server.protocol import (ChatCompletionRequest, CompletionRequest, message_dicts,
                                      to_sampling_params)
 from qengine.server.reasoning import Qwen3ReasoningParser, prompt_reasoning_state
+from qengine.server.tools import Qwen3ToolParser
 
 log = logging.getLogger("qengine.server")
 _json = msgspec.json.Encoder()
@@ -71,6 +72,28 @@ def load_generation_defaults(model_dir: str) -> dict:
     keys = ("temperature", "top_p", "top_k", "min_p", "repetition_penalty", "presence_penalty",
             "frequency_penalty")
     return {k: raw[k] for k in keys if k in raw}
+
+
+class _ChatParser:
+    """Reasoning parser, then (when the request has tools) the tool parser on the content."""
+
+    def __init__(self, reasoning: Qwen3ReasoningParser, tools: Qwen3ToolParser | None):
+        self.reasoning, self.tools = reasoning, tools
+
+    def feed(self, o: RequestOutput):
+        r, c = self.reasoning.feed(o.text, o.token_ids, o.finished)
+        if self.tools is None:
+            return r, c, []
+        c, calls = self.tools.feed(c, o.finished)
+        return r, c, calls
+
+    def finish_reason(self, engine_reason: str) -> str:
+        reason = _FINISH[engine_reason]
+        # OpenAI reports "tool_calls" when the model stopped after calling tools; a cut-off
+        # ("length") stays, since the last call may be incomplete.
+        if reason == "stop" and self.tools is not None and self.tools.calls:
+            return "tool_calls"
+        return reason
 
 
 class OpenAIServing:
@@ -151,7 +174,9 @@ class OpenAIServing:
             return err
         kwargs = dict(req.chat_template_kwargs or {})
         try:
-            text = self.tok.apply_chat_template(message_dicts(req.messages), add_generation_prompt=True, **kwargs)
+            tools, _ = req.active_tools()
+            text = self.tok.apply_chat_template(message_dicts(req.messages), add_generation_prompt=True,
+                                                tools=tools or None, **kwargs)
             prompt_ids = await self._encode(text)
             num_lp = (req.top_logprobs or 0) if req.logprobs else None
             rstate = prompt_reasoning_state(prompt_ids) if self.reasoning_parser else "closed"
@@ -160,7 +185,8 @@ class OpenAIServing:
             return _error(400, str(e))
         rid = f"chatcmpl-{uuid.uuid4().hex}"
         created = int(time.time())
-        parsers = [Qwen3ReasoningParser(rstate) for _ in range(req.n)]
+        parsers = [_ChatParser(Qwen3ReasoningParser(rstate), Qwen3ToolParser() if tools else None)
+                   for _ in range(req.n)]
         if req.stream:
             include_usage = bool(req.stream_options and req.stream_options.include_usage)
             return StreamingResponse(self._chat_stream(rid, created, prompt_ids, params, req.n, include_usage,
@@ -176,7 +202,7 @@ class OpenAIServing:
         finals: dict[int, RequestOutput] = {}
         try:
             async for o in self.llm.generate(prompt_ids, params, rid, n=n):
-                r, c = parsers[o.index].feed(o.text, o.token_ids, o.finished)
+                r, c, _ = parsers[o.index].feed(o)
                 reasoning[o.index] += r
                 texts[o.index] += c
                 if o.logprobs:
@@ -190,16 +216,22 @@ class OpenAIServing:
         choices = []
         for i in range(n):
             f = finals[i]
-            thought = parsers[i].used_reasoning
+            p = parsers[i]
+            thought = p.reasoning.used_reasoning
+            calls = p.tools.calls if p.tools else []
             msg = {"role": "assistant",
-                   # No answer after the reasoning (cut off while thinking): null, as vLLM does.
-                   "content": texts[i] if texts[i] or not thought else None,
+                   # No answer after the reasoning (cut off while thinking), or only tool calls:
+                   # null, as vLLM and OpenAI do.
+                   "content": texts[i] if texts[i] or not (thought or calls) else None,
                    **self._reasoning_fields(reasoning[i] if thought and include_reasoning else None)}
+            if calls:
+                msg["tool_calls"] = [{"id": c.id, "type": "function",
+                                      "function": {"name": c.name, "arguments": c.arguments}} for c in calls]
             choices.append({
                 "index": i,
                 "message": msg,
                 "logprobs": {"content": self._chat_logprobs(lps[i])} if params.logprobs is not None else None,
-                "finish_reason": _FINISH[f.finish_reason], "stop_reason": f.stop_reason,
+                "finish_reason": p.finish_reason(f.finish_reason), "stop_reason": f.stop_reason,
             })
         body = {"id": rid, "object": "chat.completion", "created": created, "model": self.model_name,
                 "choices": choices, "usage": self._usage(len(prompt_ids), list(finals.values()))}
@@ -220,15 +252,17 @@ class OpenAIServing:
         finals = []
         try:
             async for o in self.llm.generate(prompt_ids, params, rid, n=n):
-                r, c = parsers[o.index].feed(o.text, o.token_ids, o.finished)
+                r, c, calls = parsers[o.index].feed(o)
                 delta = {}
                 if r and include_reasoning:
                     delta.update(self._reasoning_fields(r))
                 if c:
                     delta["content"] = c
+                if calls:
+                    delta["tool_calls"] = [d.to_openai() for d in calls]
                 choice = {"index": o.index, "delta": delta,
                           "logprobs": {"content": self._chat_logprobs(o.logprobs)} if o.logprobs else None,
-                          "finish_reason": _FINISH[o.finish_reason] if o.finished else None}
+                          "finish_reason": parsers[o.index].finish_reason(o.finish_reason) if o.finished else None}
                 if o.finished:
                     choice["stop_reason"] = o.stop_reason
                     finals.append(o)

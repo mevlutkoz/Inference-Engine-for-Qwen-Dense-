@@ -94,7 +94,15 @@ class _DecodeGraph:
         dev = runner.device
         self.B = B
         self.inputs = torch.zeros(3, B, dtype=torch.int64, device=dev)  # ids, positions, slots
-        max_pages = runner.cache.pool.num_blocks + 1 + B  # every block + one per padded row
+        # Page indices of the whole batch: up to one full block table per row. NOT "every block
+        # once": with prefix caching a shared block is in the table of each request using it,
+        # so the sum can exceed the pool (found in phase 5: 64 rows sharing a prefix overflowed
+        # num_blocks + 1 + B). A request holds at most min(ceil(max_model_len / block_size),
+        # num_blocks) distinct blocks; a padded row holds 1. vLLM's block table has the same
+        # bound: [max_num_seqs, max_blocks_per_seq]. 64 rows x 2560 pages = 640 KB at most.
+        bs = runner.cache.block_size
+        per_row = min(-(-runner.max_model_len // bs), runner.cache.pool.num_blocks)
+        max_pages = B * max(per_row, 1)
         self.indptr = torch.zeros(B + 1, dtype=torch.int32, device=dev)
         self.indices = torch.zeros(max_pages, dtype=torch.int32, device=dev)
         self.last = torch.zeros(B, dtype=torch.int32, device=dev)

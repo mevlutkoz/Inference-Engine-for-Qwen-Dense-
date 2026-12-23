@@ -97,3 +97,31 @@ def test_padded_graph_equals_eager_with_null_block_dummies(setup, R, B):
         _free_all(cache, seqs)
     assert out_g.shape[0] == R
     assert torch.equal(out_e, out_g)
+
+
+def test_shared_prefix_blocks_counted_once_per_request(setup):
+    """With prefix caching, a block shared by several requests is in each of their block tables,
+    so a batch can hold more page indices than the pool has blocks. Regression (found in phase 5,
+    sub-step 5 with n=4 fan-out under load): the graph's page-index buffer was sized for
+    num_blocks + 1 + B and the copy into it failed (332 vs 588). Here 64 requests share a
+    14-block prefix: 64 x 15 = 960 pages > 800 + 1 + 64."""
+    _, cache, eager, graph = setup
+    B, shared_len = 64, 14 * 16
+    prefix = SequenceBlocks()
+    prefix.grow(cache.pool, shared_len)
+    eager.forward([StepRequest(prefix, [3000 + j for j in range(shared_len)], 0)])
+    seqs = []
+    try:
+        for _ in range(B):
+            s = SequenceBlocks()
+            cache.pool.touch(prefix.blocks)  # one more reference, as a prefix-cache hit takes
+            s.blocks = list(prefix.blocks)
+            s.grow(cache.pool, shared_len + 1)  # its own block for the decoded token
+            seqs.append(s)
+        assert sum(len(s.blocks) for s in seqs) > cache.pool.num_blocks + 1 + B
+        reqs = [StepRequest(s, [700 + i], shared_len) for i, s in enumerate(seqs)]
+        out_g = graph.forward(reqs).clone()
+        out_e = eager.forward(reqs).clone()
+    finally:
+        _free_all(cache, seqs + [prefix])
+    assert torch.equal(out_e, out_g)

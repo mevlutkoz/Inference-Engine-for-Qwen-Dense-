@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import time
+from typing import Literal
 
 import httpx2 as httpx  # the HTTP client the openai package ships with (httpx2, an httpx fork)
 import openai
@@ -38,6 +39,24 @@ QUESTIONS = [
     "Explain rotary position embeddings in two sentences.", "İstanbul'u iki cümleyle anlat. 🌸",
     "Give one tip for writing clean Python.", "What does a KV cache store?",
 ] + [f"Give me fact number {i} about the number {i * 7}." for i in range(8)]  # 16
+
+
+class WeatherArgs(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(extra="forbid")
+    city: str
+    unit: Literal["celsius", "fahrenheit"] = "celsius"
+
+
+class TimeArgs(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(extra="forbid")
+    timezone: str
+
+
+TOOL_WEATHER = {"type": "function", "function": {"name": "get_weather", "description": "Current weather in a city",
+                                                 "parameters": WeatherArgs.model_json_schema()}}
+TOOL_TIME = {"type": "function", "function": {"name": "get_time", "description": "Current time in a timezone",
+                                              "parameters": TimeArgs.model_json_schema()}}
+ARGS = {"get_weather": WeatherArgs, "get_time": TimeArgs}
 
 
 def _free_port() -> int:
@@ -274,7 +293,11 @@ def test_errors_use_openai_format(server, client):
     bad = [
         dict(temperature=-1), dict(logit_bias={"5": 1.0}), dict(max_tokens=10**6),
         dict(top_logprobs=3), dict(extra_body={"top_k": -5}), dict(n=0),
-        dict(tools=[{"type": "function", "function": {"name": "f", "parameters": {}}}]),
+        # Tools (sub-step 5 replaced the earlier "tools are not supported" case): a named tool
+        # that is not in tools, a tool with no name, and tools combined with a response format.
+        dict(tools=[TOOL_WEATHER], tool_choice={"type": "function", "function": {"name": "nope"}}),
+        dict(tools=[{"type": "function", "function": {"parameters": {}}}]),
+        dict(tools=[TOOL_WEATHER], response_format={"type": "json_object"}),
         dict(response_format={"type": "json_schema", "json_schema": {"name": "x"}}),
     ]
     for kw in bad:
@@ -399,3 +422,133 @@ def test_json_schema_applies_after_thinking(client):
         assert c.finish_reason == "stop", c
         assert c.message.model_extra["reasoning"]  # it did think
         Person.model_validate_json(c.message.content)
+
+
+# ------------------------------------------------------------------------- tools (sub-step 5)
+
+TOOL_Q = [{"role": "user", "content": "What's the weather in Paris and in Ankara right now?"}]
+
+
+def _offline_tool_ref(tok, eng, messages, think, **req_kw):
+    """What the server must return: the same request mapped by the same protocol code, run on
+    the offline engine, split by the same parsers."""
+    from qengine.server.api_server import load_generation_defaults
+    from qengine.server.protocol import ChatCompletionRequest, message_dicts, to_sampling_params
+    from qengine.server.reasoning import Qwen3ReasoningParser, prompt_reasoning_state
+    from qengine.server.tools import Qwen3ToolParser
+    req = ChatCompletionRequest(model=NAME, messages=messages, chat_template_kwargs={"enable_thinking": think},
+                                **req_kw)
+    tools, _ = req.active_tools()
+    ids = tok.encode_chat(message_dicts(req.messages), tools=tools or None, enable_thinking=think)
+    state = prompt_reasoning_state(ids)
+    out = _ref(eng, ids, to_sampling_params(req, load_generation_defaults(M06), len(ids), 4784, None, state))
+    _, c = Qwen3ReasoningParser(state).feed(out.text, out.output_ids, True)
+    tp = Qwen3ToolParser()
+    c, _ = tp.feed(c, True)
+    return out, c, [(x.name, x.arguments) for x in tp.calls]
+
+
+@pytest.mark.parametrize("think", [False, True])
+def test_tool_calls_match_offline_stream_and_non_stream(client, offline, think):
+    tok, eng = offline
+    kw = dict(tools=[TOOL_WEATHER, TOOL_TIME], tool_choice="required", seed=0, max_tokens=1500)
+    raw, exp_content, exp_calls = _offline_tool_ref(tok, eng, TOOL_Q, think, **kw)
+    assert raw.finish_reason == "eos" and exp_calls, raw.text[-300:]
+    r = client.chat.completions.create(model=NAME, messages=TOOL_Q, extra_body={"chat_template_kwargs": {"enable_thinking": think}}, **kw)
+    c = r.choices[0]
+    assert c.finish_reason == "tool_calls"
+    assert [(t.function.name, t.function.arguments) for t in c.message.tool_calls] == exp_calls
+    assert all(t.type == "function" and t.id.startswith("call_") for t in c.message.tool_calls)
+    assert len({t.id for t in c.message.tool_calls}) == len(exp_calls)
+    assert (c.message.content or "") == exp_content
+    assert bool(c.message.model_extra["reasoning"]) is think
+    # Streaming: the pieces add up to the same calls; id and name come once, in the first piece.
+    calls, content, finish = {}, "", None
+    for ch in client.chat.completions.create(model=NAME, messages=TOOL_Q, stream=True,
+                                             extra_body={"chat_template_kwargs": {"enable_thinking": think}}, **kw):
+        if not ch.choices:
+            continue
+        d = ch.choices[0].delta
+        content += d.content or ""
+        for t in d.tool_calls or []:
+            if t.index not in calls:
+                assert t.id and t.function.name
+                calls[t.index] = [t.function.name, ""]
+            else:
+                assert t.id is None and t.function.name is None
+            calls[t.index][1] += t.function.arguments or ""
+        finish = ch.choices[0].finish_reason or finish
+    assert [tuple(calls[i]) for i in sorted(calls)] == exp_calls
+    assert content == exp_content and finish == "tool_calls"
+
+
+def test_multi_turn_with_tool_results(client, offline):
+    """The client runs the tools and sends the results back; the model answers from them."""
+    tok, eng = offline
+    kw = dict(tools=[TOOL_WEATHER], seed=0, max_tokens=300, temperature=0)
+    first = client.chat.completions.create(model=NAME, messages=TOOL_Q, tool_choice="required", extra_body=NO_THINK, **kw)
+    msg = first.choices[0].message
+    history = TOOL_Q + [msg.model_dump(exclude_none=True, include={"role", "content", "tool_calls"})]
+    for t in msg.tool_calls:
+        city = json.loads(t.function.arguments)["city"]
+        history.append({"role": "tool", "tool_call_id": t.id, "content": json.dumps({"city": city, "temp_c": 17})})
+    second = client.chat.completions.create(model=NAME, messages=history, extra_body=NO_THINK, **kw)
+    c = second.choices[0]
+    _, exp_content, exp_calls = _offline_tool_ref(tok, eng, history, False, **kw)
+    assert (c.message.content or "") == exp_content and [(t.function.name, t.function.arguments)
+                                                          for t in c.message.tool_calls or []] == exp_calls
+    assert c.finish_reason == ("tool_calls" if exp_calls else "stop")
+    assert "17" in exp_content  # it answered from the tool result
+
+
+def test_tool_choice_none_and_named(client, offline):
+    tok, eng = offline
+    # "none": the model does not see the tools at all; plain chat, identical to no tools.
+    r = client.chat.completions.create(model=NAME, messages=TOOL_Q, tools=[TOOL_WEATHER], tool_choice="none",
+                                       max_tokens=60, temperature=0, extra_body=NO_THINK)
+    assert r.choices[0].message.tool_calls is None
+    assert r.choices[0].message.content == _ref(eng, _chat_ids(tok, TOOL_Q[0]["content"]),
+                                                SamplingParams(max_new_tokens=60)).text
+    # Named: exactly one call of that tool, even though the question is about the weather.
+    r = client.chat.completions.create(model=NAME, messages=TOOL_Q, tools=[TOOL_WEATHER, TOOL_TIME],
+                                       tool_choice={"type": "function", "function": {"name": "get_time"}},
+                                       max_tokens=200, seed=0, extra_body=NO_THINK)
+    calls = r.choices[0].message.tool_calls
+    assert [t.function.name for t in calls] == ["get_time"]
+    TimeArgs.model_validate_json(calls[0].function.arguments)
+
+
+def test_sampled_tool_calls_are_always_valid(server):
+    """Success criterion 4: >= 100 tool calls sampled at T=1.0, every one parses and validates."""
+    prompts = ["What's the weather in Paris and in Ankara right now?", "Is it raining in Tokyo? Use fahrenheit.",
+               "What time is it in Istanbul?", "Weather and local time in New York, please.",
+               "İzmir'de hava nasıl?", "Compare the weather in Oslo, Rome and Cairo."]
+    choices = ["required", {"type": "function", "function": {"name": "get_weather"}},
+               {"type": "function", "function": {"name": "get_time"}}]
+    jobs = [(p, choice, think) for p in prompts for choice in choices for think in (False, True)]  # 36 requests
+
+    async def run():
+        ac = openai.AsyncOpenAI(base_url=f"{server}/v1", api_key="unused", max_retries=0, timeout=600)
+
+        async def one(k, p, choice, think):
+            return await ac.chat.completions.create(
+                model=NAME, messages=[{"role": "user", "content": p}], tools=[TOOL_WEATHER, TOOL_TIME],
+                tool_choice=choice, temperature=1.0, top_p=1.0, n=4, seed=1000 + k, max_tokens=2500,
+                extra_body={"chat_template_kwargs": {"enable_thinking": think}, "top_k": 0})
+        try:
+            return await asyncio.gather(*(one(k, *j) for k, j in enumerate(jobs)))
+        finally:
+            await ac.close()
+
+    total = 0
+    for (p, choice, _), r in zip(jobs, asyncio.run(run())):
+        for c in r.choices:
+            assert c.finish_reason == "tool_calls", (p, c)
+            assert c.message.tool_calls, (p, c)
+            if isinstance(choice, dict):
+                assert [t.function.name for t in c.message.tool_calls] == [choice["function"]["name"]]
+            for t in c.message.tool_calls:
+                ARGS[t.function.name].model_validate_json(t.function.arguments)  # raises if invalid
+                total += 1
+    assert total >= 100, total
+    print(f"\n{total} sampled tool calls, all valid")

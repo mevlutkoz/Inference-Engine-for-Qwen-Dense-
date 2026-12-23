@@ -370,3 +370,32 @@ process, called by our own scripts. What is missing for real use:
   - Mutants (4/4 caught): schema not wrapped in the reasoning tag; flexible-whitespace JSON in
     tags; empty-string content instead of null when only reasoning was produced; no
     `reasoning_content` alias. Full suite: 456 passed.
+- Sub-step 5 (tool calling), decisions and findings:
+  - The risk of section 4.4 was real: XGrammar's built-in `qwen_3` tag with reasoning on starts
+    the think block with begin "" and excludes "<think>", so it rejected outputs where the model
+    writes "<think>" itself (verified with a matcher). Also, `import xgrammar` takes 1.25 s and
+    loads torch in the API process. So `qengine/server/tools.py` builds the tag itself: the tool
+    part is identical to the built-in one (a test compares them for auto, required, required
+    without parallel calls and named tools), and the think part is reasoning_structural_tag.
+  - Every request with tools is grammar-constrained ("auto" too: free text, but any
+    "<tool_call>" must continue as a valid call). tool_choice "none" shows no tools to the model.
+    tools together with response_format / structured_outputs are refused (400): two grammars for
+    one answer are not combined.
+  - The parser keys on the text "<tool_call>", the same rule the grammar trigger uses. Streaming:
+    first piece of a call = id + name, then argument text; the tail that may start
+    `}\n</tool_call>` is held back. Whitespace next to call blocks is dropped. A call cut off by
+    max_tokens is reported with partial arguments and finish_reason "length"; otherwise
+    finish_reason is "tool_calls" when calls were made.
+  - Found and fixed: the parser dropped held-back whitespace before a call ("Let " + "me" became
+    "Letme"), caught by character-level chunking.
+  - Found and fixed, a phase 3 bug: the decode CUDA graph's page-index buffer was sized
+    num_blocks + 1 + B, assuming each block appears once in a batch. With prefix caching a
+    shared block appears in every table that uses it; n=4 fan-out under load overflowed it
+    (332 vs 588) and killed the engine core. Now B x min(ceil(max_model_len / block_size),
+    num_blocks), the same bound as vLLM's block table; regression test in test_batch_graphs.py.
+  - Criterion 4: 36 requests x n=4 at T=1.0 (top_p 1, top_k 0), required and named tools,
+    thinking on and off: 176 tool calls, all parse and validate (pydantic, extra="forbid").
+  - Mutants (9/9 caught): required without at_least_one; parallel_tool_calls ignored; no
+    hold-back of the closing tag; the whitespace bug; tools not shown to the model; finish_reason
+    left as "stop"; tool_choice "none" still enforced; no thinking before calls; old graph
+    buffer size.
