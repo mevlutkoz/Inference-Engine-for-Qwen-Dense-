@@ -269,3 +269,20 @@ process, called by our own scripts. What is missing for real use:
   pyzmq 27.3.0, msgspec 0.23.0 (runtime) and openai 3.76.1 (dev). Side packages pulled in:
   starlette 1.11.2, opentelemetry-api 1.46.2 (by fastapi), jiter 0.21.0, sniffio 1.3.1 (by openai).
   torch and every other existing pin unchanged.
+- Sub-step 1 (engine core process and IPC):
+  - `LLMEngine.abort` / `Scheduler.abort`, an id -> request map, `last_sampled`, and
+    `detokenize=False` (the tokenizer is kept for XGrammar only). `Request.num_cached_tokens` is set
+    at the first admission (usage reporting).
+  - `qengine/engine/core_messages.py` (msgspec structs), `core.py` (EngineCore logic +
+    `run_engine_core`: busy loop, input/output threads, parent-pid watchdog), `core_client.py`
+    (`AsyncEngineClient`).
+  - Deviation, for a light API process: `TokenLogprob` moved to `qengine/sampling/outputs.py`
+    (re-exported from `logprobs.py`), and `qengine.sampling.Sampler` is imported lazily. Importing
+    the client side takes 0.04 s and loads no torch, Triton or FlashInfer.
+  - Bug found while testing: zmq PUSH sends wait forever when no peer is connected, so
+    `shutdown()` after a failed start hung. Sends are now non-blocking (SNDHWM=0, so `zmq.Again`
+    means "no peer") through a synchronous shadow socket: `zmq.asyncio` puts `zmq.Again` inside the
+    returned future instead of raising it (checked). Every wait in the tests now has a deadline.
+  - `benchmarks/ipc_bench.py`: msgspec is 4-9x faster than pickle. One step's message for 64
+    requests: 2.3 µs encode, 6.6 µs decode. Round trip between processes: 50 µs (R=1) to 131 µs
+    (R=64 with 5 logprobs).

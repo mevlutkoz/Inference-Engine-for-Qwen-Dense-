@@ -123,6 +123,8 @@ class Scheduler:
             if self.enable_prefix_caching:
                 self.prefix_query_tokens += req.num_tokens
                 self.prefix_hit_tokens += start
+            if req.num_cached_tokens is None:  # first admission only: what the client is billed
+                req.num_cached_tokens = start
             req.seq.grow(self.pool, req.num_computed + n)
             req.status = RequestStatus.RUNNING
             self.running.append(req)
@@ -169,3 +171,13 @@ class Scheduler:
         req.status = RequestStatus.FINISHED
         req.seq.free(self.pool)
         self.running.remove(req)
+
+    def abort(self, req: Request) -> None:
+        """Remove a request wherever it is. A WAITING request (never admitted, or preempted)
+        holds no blocks; a RUNNING one is finished like any other."""
+        if req.status is RequestStatus.RUNNING:
+            self.finish(req, "abort")
+        elif req.status is RequestStatus.WAITING:
+            self.waiting.remove(req)
+            req.finish_reason = "abort"
+            req.status = RequestStatus.FINISHED

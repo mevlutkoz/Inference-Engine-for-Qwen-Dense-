@@ -25,15 +25,11 @@ from typing import NamedTuple
 import torch
 
 from qengine.kernels.logprobs import lse_and_rank
+from qengine.sampling.outputs import TokenLogprob  # noqa: F401  (re-exported)
 
 MAX_LOGPROBS = 20  # OpenAI's top_logprobs limit, and vLLM's default max_logprobs
 
 
-class TokenLogprob(NamedTuple):
-    token_id: int
-    logprob: float
-    rank: int
-    top: list[tuple[int, float]]  # (token_id, logprob), most likely first; N entries
 
 
 class LogprobsGPU(NamedTuple):

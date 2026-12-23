@@ -26,7 +26,8 @@ from qengine.sampling.sampler import Sampler
 class LLMEngine:
     def __init__(self, model, eos_token_ids=frozenset(), num_blocks: int | None = None,
                  max_batched_tokens: int = 2048, max_num_seqs: int = 64, max_model_len: int | None = None,
-                 gpu_memory_utilization: float = 0.90, enable_prefix_caching: bool = True, tokenizer=None):
+                 gpu_memory_utilization: float = 0.90, enable_prefix_caching: bool = True, tokenizer=None,
+                 detokenize: bool = True):
         dtype = model.model.embed_tokens.weight.dtype
         dev = next(model.parameters()).device
         use_graphs = model.engine is not None and model.engine.cuda_graph
@@ -55,7 +56,13 @@ class LLMEngine:
         self.eos_token_ids = frozenset(eos_token_ids)
         # With a tokenizer every request gets an IncrementalDetokenizer: text, streaming chunks
         # and stop strings. Without one, the engine is token-only (phases 1-3).
+        # detokenize=False (the engine core process of phase 5): the tokenizer is kept for
+        # XGrammar only; text and stop strings are the API process's job (vLLM V1 split), so
+        # stop strings are accepted here and ignored.
         self.tokenizer = tokenizer
+        self.detokenize = detokenize and tokenizer is not None
+        self.requests: dict[str, Request] = {}  # unfinished requests by id (for abort)
+        self.last_sampled: list[tuple[Request, int]] = []  # (request, token) of the last step
         self.vocab_size = model.cfg.vocab_size
         self._grammar = None  # GrammarBackend, created by the first structured request
         # Benchmark switch: False waits for the forward pass before filling the grammar
@@ -122,9 +129,11 @@ class LLMEngine:
     def add_request(self, prompt_ids: list[int], params: SamplingParams | None = None,
                     request_id: str | None = None) -> Request:
         req = Request(prompt_ids, params or SamplingParams(), self.eos_token_ids, self.cache.block_size, request_id)
-        if self.tokenizer is not None:
+        if req.request_id in self.requests:
+            raise ValueError(f"request id {req.request_id!r} is already in use")
+        if self.detokenize:
             req.detok = IncrementalDetokenizer(self.tokenizer, req.params)
-        elif req.params.stop or req.params.structured:
+        elif self.tokenizer is None and (req.params.stop or req.params.structured):
             raise ValueError("stop strings and structured output need an engine with a tokenizer")
         if req.params.structured:
             if self._grammar is None:  # built on first use: importing xgrammar alone takes ~4 s
@@ -132,7 +141,26 @@ class LLMEngine:
                 self._grammar = GrammarBackend(self.tokenizer, self.vocab_size, self.scheduler.max_num_seqs)
             req.matcher = self._grammar.matcher(req.params)
         self.scheduler.add(req)
+        self.requests[req.request_id] = req
         return req
+
+    def abort(self, request_ids) -> list[Request]:
+        """Cancel requests (a client went away, or the API process found a stop string).
+
+        Waiting or preempted requests hold no blocks and just leave the queue; running ones
+        give their blocks back (full blocks stay in the prefix cache, LRU, like any finished
+        request). Their penalty slots are released. Unknown ids are ignored: the request may
+        have finished in the step that ran while the abort message was on its way."""
+        aborted = []
+        for rid in request_ids:
+            req = self.requests.pop(rid, None)
+            if req is None:
+                continue
+            self.scheduler.abort(req)
+            self.sampler.release(rid)
+            req.matcher = None
+            aborted.append(req)
+        return aborted
 
     def has_unfinished(self) -> bool:
         return self.scheduler.has_unfinished()
@@ -192,7 +220,8 @@ class LLMEngine:
                     and r.status != RequestStatus.FINISHED:
                 self.scheduler.finish(r, "eos")
                 finished.append(r)
-        if self.tokenizer is not None:
+        self.last_sampled = [(r, t) for (r, _), t in zip(out.scheduled, sampled) if t is not None]
+        if self.detokenize:
             done = set(map(id, finished))
             for (r, _), t in zip(out.scheduled, sampled):
                 if t is None:
@@ -207,6 +236,7 @@ class LLMEngine:
                         finished.append(r)
         for r in finished:
             self.sampler.release(r.request_id)  # its penalty slot, if it had one
+            self.requests.pop(r.request_id, None)
         return finished
 
     def generate(self, prompts: list[list[int]], params: SamplingParams | list[SamplingParams] | None = None

@@ -47,11 +47,13 @@ class Request:
         self.num_computed = 0
         self.seq = SequenceBlocks(block_size)
         self.status = RequestStatus.WAITING
-        self.finish_reason: str | None = None  # "eos" | "stop" | "length" | "max_model_len"
+        self.finish_reason: str | None = None  # "eos" | "stop" | "length" | "max_model_len" | "abort"
         self.stop_reason: str | int | None = None  # the stop string or stop token id that matched
         self.detok = None  # IncrementalDetokenizer, when the engine has a tokenizer (phase 4)
         self.matcher = None  # xgrammar GrammarMatcher for structured output (phase 4)
         self.num_preemptions = 0
+        # Prompt tokens found in the prefix cache at the first admission (usage reporting).
+        self.num_cached_tokens: int | None = None
         self.step_logits: list[torch.Tensor] = []
         # One TokenLogprob per output token when params.logprobs is set (phase 4). Preemption
         # keeps generated tokens, so it keeps their logprobs too: only new tokens add entries.

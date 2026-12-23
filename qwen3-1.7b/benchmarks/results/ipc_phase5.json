@@ -1,0 +1,74 @@
+[
+  {
+    "R": 1,
+    "logprobs": null,
+    "msgpack_bytes": 98,
+    "pickle_bytes": 211,
+    "msgspec_encode_us": 0.19857884908560663,
+    "msgspec_decode_us": 0.4055282493936829,
+    "pickle_dumps_us": 1.8085812000208534,
+    "pickle_loads_us": 1.3914171999203973,
+    "rtt_median_us": 49.86801650375128,
+    "rtt_p99_us": 59.36599336564541
+  },
+  {
+    "R": 1,
+    "logprobs": 5,
+    "msgpack_bytes": 177,
+    "pickle_bytes": 347,
+    "msgspec_encode_us": 0.24512169911758974,
+    "msgspec_decode_us": 0.5546553496969864,
+    "pickle_dumps_us": 2.832167499582283,
+    "pickle_loads_us": 2.2122691007098183,
+    "rtt_median_us": 51.054987125098705,
+    "rtt_p99_us": 61.74101145006716
+  },
+  {
+    "R": 16,
+    "logprobs": null,
+    "msgpack_bytes": 895,
+    "pickle_bytes": 1142,
+    "msgspec_encode_us": 0.7228391943499446,
+    "msgspec_decode_us": 1.7515304032713175,
+    "pickle_dumps_us": 4.521304811351001,
+    "pickle_loads_us": 3.7519231904298067,
+    "rtt_median_us": 53.43000520952046,
+    "rtt_p99_us": 67.67798913642764
+  },
+  {
+    "R": 16,
+    "logprobs": 5,
+    "msgpack_bytes": 2159,
+    "pickle_bytes": 2688,
+    "msgspec_encode_us": 2.4135792162269354,
+    "msgspec_decode_us": 5.487306392751634,
+    "pickle_dumps_us": 13.333099195733666,
+    "pickle_loads_us": 9.61727041285485,
+    "rtt_median_us": 66.4890103507787,
+    "rtt_p99_us": 81.92501263692975
+  },
+  {
+    "R": 64,
+    "logprobs": null,
+    "msgpack_bytes": 3439,
+    "pickle_bytes": 4118,
+    "msgspec_encode_us": 2.3403846194597486,
+    "msgspec_decode_us": 6.556884611013513,
+    "pickle_dumps_us": 13.258375055067097,
+    "pickle_loads_us": 10.590721220255663,
+    "rtt_median_us": 68.86498886160553,
+    "rtt_p99_us": 91.42397902905941
+  },
+  {
+    "R": 64,
+    "logprobs": 5,
+    "msgpack_bytes": 8495,
+    "pickle_bytes": 10176,
+    "msgspec_encode_us": 8.056250058311539,
+    "msgspec_decode_us": 23.202160194229624,
+    "pickle_dumps_us": 50.21363139325658,
+    "pickle_loads_us": 35.09436217614282,
+    "rtt_median_us": 130.60501078143716,
+    "rtt_p99_us": 184.03399735689163
+  }
+]
