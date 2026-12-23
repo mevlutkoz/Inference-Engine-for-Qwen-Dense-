@@ -303,3 +303,31 @@ process, called by our own scripts. What is missing for real use:
     the engine request; n = 3 seeded samples equal individual runs with seed + i; merged deltas
     for a slow consumer; cancelled tasks and closed generators free their blocks; rejected
     requests; engine death fails open streams. 6 of 6 mutants caught.
+- Sub-step 3 (HTTP server):
+  - `qengine/server/protocol.py` (pydantic request models, `to_sampling_params`),
+    `qengine/server/api_server.py` (FastAPI app: `/health`, `/v1/models`, `/metrics` gauges,
+    `/v1/completions`, `/v1/chat/completions`, SSE streaming, OpenAI error format, 400 instead of
+    FastAPI's 422), `scripts/serve.py` (uvicorn + uvloop, h11 parser).
+  - Defaults from `generation_config.json` for parameters the request leaves out. `max_tokens`
+    left out means "until the context is full" (OpenAI semantics).
+  - New engine behaviour: `LLMEngine.fit_max_model_len`. Without `--max-model-len` the limit is
+    lowered to what the KV pool holds (Qwen3's 40,960 does not fit in 8 GB); an explicit value
+    that does not fit stops the start-up, as in vLLM.
+  - Disconnects: streaming responses are cancelled by Starlette when a write fails or the client
+    goes away. Non-streaming requests race the handler against an `http.disconnect` listener
+    (vLLM's `with_cancellation`).
+  - Ctrl+C: SIGINT reaches the whole process group. The engine core now ignores SIGINT (the API
+    process sends Shutdown) and exits quietly on SIGTERM, so a Ctrl+C no longer prints a
+    KeyboardInterrupt traceback from the child.
+  - Correction to section 4.3: openai 3.76.1 depends on `httpx2` (an httpx fork), not `httpx`.
+    The tests use `httpx2` (already installed with openai); no new package.
+  - Tests (11), against a real server process with the official client:
+    - 16 concurrent chats identical to the offline engine (success criterion 2);
+    - stream == non-stream; completions with text and token prompts; logprobs (values, bytes);
+      defaults from generation_config; n = 3 and usage; stop strings; JSON schema and
+      json_object;
+    - 13 error cases in the OpenAI format;
+    - 32 streams disconnected mid-generation: every KV block back within 1 s (success
+      criterion 3); a non-streaming request abandoned by its client is aborted.
+    - 6 of 6 mutants caught. The 6th (usage of n > 1 samples) survived at first; a test was
+      added for it.

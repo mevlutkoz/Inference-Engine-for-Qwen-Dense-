@@ -144,6 +144,20 @@ class LLMEngine:
         self.requests[req.request_id] = req
         return req
 
+    def fit_max_model_len(self, explicit: bool) -> int:
+        """Make max_model_len fit the KV pool: a single request may need the whole context, and
+        the scheduler refuses requests that could never fit. With an explicit max_model_len that
+        is too large this is a configuration error (vLLM refuses to start the same way);
+        otherwise the limit is lowered to the pool's capacity. Lowering is safe: RoPE tables
+        and buffers were built for the larger value."""
+        cap = self.cache.pool.num_blocks * self.cache.block_size
+        if self.runner.max_model_len > cap:
+            if explicit:
+                raise ValueError(f"max_model_len={self.runner.max_model_len} needs more KV cache than the "
+                                 f"pool holds ({cap} tokens): lower it or raise gpu_memory_utilization")
+            self.runner.max_model_len = self.scheduler.max_model_len = cap
+        return self.runner.max_model_len
+
     def abort(self, request_ids) -> list[Request]:
         """Cancel requests (a client went away, or the API process found a stop string).
 

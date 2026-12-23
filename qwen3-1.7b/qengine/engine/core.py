@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import os
 import queue
+import sys
 import threading
 import time
 import traceback
@@ -121,12 +122,26 @@ def _build_engine(args: EngineArgs):
                     max_batched_tokens=args.max_batched_tokens, max_num_seqs=args.max_num_seqs,
                     max_model_len=args.max_model_len, gpu_memory_utilization=args.gpu_memory_utilization,
                     enable_prefix_caching=args.enable_prefix_caching, tokenizer=tok, detokenize=False)
+    eng.fit_max_model_len(explicit=args.max_model_len is not None)
     return eng, tok
 
 
 def run_engine_core(args: EngineArgs, input_addr: str, output_addr: str, parent_pid: int) -> None:
     """Entry point of the spawned engine core process."""
+    import signal
+
     import zmq
+
+    # Ctrl+C in a terminal sends SIGINT to the whole process group, this child included. The API
+    # process owns the shutdown (it sends Shutdown and waits), so the child ignores SIGINT
+    # instead of dying with a KeyboardInterrupt in the middle of a step. SIGTERM (terminate()
+    # from the parent, `kill`) ends it quietly.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+    def _on_sigterm(*_):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
     ctx = zmq.Context()
     out_sock = ctx.socket(zmq.PUSH)
@@ -179,7 +194,8 @@ def run_engine_core(args: EngineArgs, input_addr: str, output_addr: str, parent_
         # process why, then exit. It fails every open request; restarting is left to whoever
         # runs the server. A zmq socket is not thread-safe, so once the output thread runs, the
         # message goes through its queue (after any outputs already queued).
-        dead = EngineDead(traceback.format_exc())
+        dead = EngineDead(traceback.format_exc() if not isinstance(sys.exc_info()[1], SystemExit)
+                          else "the engine core was terminated (SIGTERM)")
         if threads[1].is_alive():
             output_q.put(dead)
         else:
