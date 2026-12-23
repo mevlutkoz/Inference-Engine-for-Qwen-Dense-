@@ -30,10 +30,23 @@ dependencies = [
     # Correctness reference (phase 1+) and HF baseline (phase 0). Brings
     # huggingface-hub (the `hf` download CLI), tokenizers and safetensors.
     "transformers==5.27.0",
+    # API server (phase 5, approved 2026-12-23): HTTP routes + pydantic validation + SSE,
+    # the ASGI server, and the libuv event loop that vLLM and SGLang also run on.
+    "fastapi==0.168.4",
+    "uvicorn==0.58.0",
+    "uvloop==0.24.0",
+    # IPC between the API process and the engine core process (vLLM V1 design): ZeroMQ
+    # sockets carry msgpack messages encoded and decoded by typed msgspec structs.
+    "pyzmq==27.3.0",
+    "msgspec==0.23.0",
 ]
 
 [dependency-groups]
-dev = ["pytest==9.2.0"]
+dev = [
+    # The official client: end-to-end tests of the server (phase 5) and the benchmark client.
+    "openai==3.76.1",
+    "pytest==9.2.0",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
