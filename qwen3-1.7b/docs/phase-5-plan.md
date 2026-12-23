@@ -342,3 +342,31 @@ process, called by our own scripts. What is missing for real use:
   - `EngineCore.handle` reports any exception from `add_request` to that request only.
   Tests now send invalid grammars at all three levels (engine core, AsyncLLM, HTTP). Full suite:
   441 passed.
+- Sub-step 4 (Qwen3 reasoning parser), decisions and findings:
+  - Field name: vLLM renamed `reasoning_content` to `reasoning` (vLLM reasoning_outputs docs,
+    v0.18.1 onwards); the roadmap names `reasoning_content`. We send both, with the same value,
+    so clients written for either name work.
+  - The parser works on detokenized text but switches to content only after the `</think>`
+    token id (151668) was generated: a "</think>" spelled with smaller tokens in the answer does
+    not end the reasoning. Known limitation, shared with vLLM: a hand-built "</think>" inside
+    the reasoning followed later by the real token splits at the hand-built one.
+  - `prompt_reasoning_state` reads the last turn of the prompt: "closed" (enable_thinking=False
+    pre-fills an empty think block), "open" (the model will write `<think>`), "inside" (the
+    prompt itself opened it).
+  - Structured output with thinking on: the response format is wrapped in an XGrammar
+    structural tag `<think>` any_text `</think>` "\n\n" FORMAT, so the model reasons freely
+    and the grammar applies only to the answer.
+  - Finding: a structural tag's own json_schema format allows any whitespace, and Qwen3-0.6B at
+    T=0.6 fell into a "\n  \t\t\t" loop until max_tokens (1 of 4 seeds). The engine core now
+    compiles every json_schema inside a tag to the compact-layout grammar that plain
+    json_schema requests use (any_whitespace=False). After the fix all 4 seeds end with eos in
+    313-353 tokens (were 466-2000). Compile errors are named after the inner format
+    ("invalid regex: ..."), not "structural tag".
+  - Finding: the failure tests that start their own engine core ran out of VRAM when run after
+    the server, reasoning and structured modules (three engines alive at once on 8 GB), and a
+    failed start then left the pytest process hanging at exit. Fixes: those 4 tests moved to
+    `tests/test_engine_failures.py` (no shared engine in that module); the client sockets use
+    ZMQ LINGER 0, so closing never waits for a dead peer.
+  - Mutants (4/4 caught): schema not wrapped in the reasoning tag; flexible-whitespace JSON in
+    tags; empty-string content instead of null when only reasoning was produced; no
+    `reasoning_content` alias. Full suite: 456 passed.

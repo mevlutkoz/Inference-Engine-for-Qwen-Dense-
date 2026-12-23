@@ -43,6 +43,7 @@ from qengine.engine.async_llm import AsyncLLM, RequestError, RequestOutput
 from qengine.engine.core_client import EngineDeadError
 from qengine.server.protocol import (ChatCompletionRequest, CompletionRequest, message_dicts,
                                      to_sampling_params)
+from qengine.server.reasoning import Qwen3ReasoningParser, prompt_reasoning_state
 
 log = logging.getLogger("qengine.server")
 _json = msgspec.json.Encoder()
@@ -75,8 +76,9 @@ def load_generation_defaults(model_dir: str) -> dict:
 class OpenAIServing:
     """Request handling shared by the endpoints; one instance per server."""
 
-    def __init__(self, llm: AsyncLLM, served_model_name: str, defaults: dict):
+    def __init__(self, llm: AsyncLLM, served_model_name: str, defaults: dict, reasoning_parser: bool = True):
         self.llm = llm
+        self.reasoning_parser = reasoning_parser
         self.tok = llm.tokenizer
         self.model_name = served_model_name
         self.defaults = defaults
@@ -132,10 +134,15 @@ class OpenAIServing:
         return {"prompt_tokens": prompt_len, "completion_tokens": completion,
                 "total_tokens": prompt_len + completion, "prompt_tokens_details": {"cached_tokens": cached}}
 
-    async def _prepare(self, req, prompt_ids: list[int], num_logprobs):
-        params = to_sampling_params(req, self.defaults, len(prompt_ids), self.llm.ready.max_model_len,
-                                    num_logprobs)
-        return params
+    async def _prepare(self, req, prompt_ids: list[int], num_logprobs, reasoning_state: str = "closed"):
+        return to_sampling_params(req, self.defaults, len(prompt_ids), self.llm.ready.max_model_len,
+                                  num_logprobs, reasoning_state)
+
+    @staticmethod
+    def _reasoning_fields(r: str | None) -> dict:
+        # "reasoning" is vLLM's current name; "reasoning_content" its former one (also DeepSeek's),
+        # which many clients still read. Both are sent.
+        return {"reasoning": r, "reasoning_content": r}
 
     # ------------------------------------------------------------------ endpoints
 
@@ -147,24 +154,31 @@ class OpenAIServing:
             text = self.tok.apply_chat_template(message_dicts(req.messages), add_generation_prompt=True, **kwargs)
             prompt_ids = await self._encode(text)
             num_lp = (req.top_logprobs or 0) if req.logprobs else None
-            params = await self._prepare(req, prompt_ids, num_lp)
+            rstate = prompt_reasoning_state(prompt_ids) if self.reasoning_parser else "closed"
+            params = await self._prepare(req, prompt_ids, num_lp, rstate)
         except (ValueError, TypeError) as e:
             return _error(400, str(e))
         rid = f"chatcmpl-{uuid.uuid4().hex}"
         created = int(time.time())
+        parsers = [Qwen3ReasoningParser(rstate) for _ in range(req.n)]
         if req.stream:
             include_usage = bool(req.stream_options and req.stream_options.include_usage)
-            return StreamingResponse(self._chat_stream(rid, created, prompt_ids, params, req.n, include_usage),
+            return StreamingResponse(self._chat_stream(rid, created, prompt_ids, params, req.n, include_usage,
+                                                       parsers, req.include_reasoning),
                                      media_type="text/event-stream")
-        return await _until_disconnect(raw, self._chat_full(rid, created, prompt_ids, params, req.n))
+        return await _until_disconnect(raw, self._chat_full(rid, created, prompt_ids, params, req.n, parsers,
+                                                            req.include_reasoning))
 
-    async def _chat_full(self, rid, created, prompt_ids, params, n):
+    async def _chat_full(self, rid, created, prompt_ids, params, n, parsers, include_reasoning):
         texts = [""] * n
+        reasoning = [""] * n
         lps: list[list] = [[] for _ in range(n)]
         finals: dict[int, RequestOutput] = {}
         try:
             async for o in self.llm.generate(prompt_ids, params, rid, n=n):
-                texts[o.index] += o.text
+                r, c = parsers[o.index].feed(o.text, o.token_ids, o.finished)
+                reasoning[o.index] += r
+                texts[o.index] += c
                 if o.logprobs:
                     lps[o.index] += o.logprobs
                 if o.finished:
@@ -176,9 +190,14 @@ class OpenAIServing:
         choices = []
         for i in range(n):
             f = finals[i]
+            thought = parsers[i].used_reasoning
+            msg = {"role": "assistant",
+                   # No answer after the reasoning (cut off while thinking): null, as vLLM does.
+                   "content": texts[i] if texts[i] or not thought else None,
+                   **self._reasoning_fields(reasoning[i] if thought and include_reasoning else None)}
             choices.append({
                 "index": i,
-                "message": {"role": "assistant", "content": texts[i]},
+                "message": msg,
                 "logprobs": {"content": self._chat_logprobs(lps[i])} if params.logprobs is not None else None,
                 "finish_reason": _FINISH[f.finish_reason], "stop_reason": f.stop_reason,
             })
@@ -186,7 +205,7 @@ class OpenAIServing:
                 "choices": choices, "usage": self._usage(len(prompt_ids), list(finals.values()))}
         return Response(_json.encode(body), media_type="application/json")
 
-    async def _chat_stream(self, rid, created, prompt_ids, params, n, include_usage):
+    async def _chat_stream(self, rid, created, prompt_ids, params, n, include_usage, parsers, include_reasoning):
         head = {"id": rid, "object": "chat.completion.chunk", "created": created, "model": self.model_name}
 
         def chunk(choices, usage=None):
@@ -201,13 +220,19 @@ class OpenAIServing:
         finals = []
         try:
             async for o in self.llm.generate(prompt_ids, params, rid, n=n):
-                choice = {"index": o.index, "delta": {"content": o.text} if o.text else {},
+                r, c = parsers[o.index].feed(o.text, o.token_ids, o.finished)
+                delta = {}
+                if r and include_reasoning:
+                    delta.update(self._reasoning_fields(r))
+                if c:
+                    delta["content"] = c
+                choice = {"index": o.index, "delta": delta,
                           "logprobs": {"content": self._chat_logprobs(o.logprobs)} if o.logprobs else None,
                           "finish_reason": _FINISH[o.finish_reason] if o.finished else None}
                 if o.finished:
                     choice["stop_reason"] = o.stop_reason
                     finals.append(o)
-                elif not o.text and not o.logprobs:
+                elif not delta and not o.logprobs:
                     continue  # nothing to show yet (held-back text, partial character)
                 yield chunk([choice])
         except (RequestError, EngineDeadError) as e:
@@ -313,8 +338,8 @@ async def _until_disconnect(raw: Request, work):
     return Response(status_code=499)  # nginx's "client closed request"; nobody reads it
 
 
-def build_app(llm: AsyncLLM, served_model_name: str, defaults: dict) -> FastAPI:
-    serving = OpenAIServing(llm, served_model_name, defaults)
+def build_app(llm: AsyncLLM, served_model_name: str, defaults: dict, reasoning_parser: bool = True) -> FastAPI:
+    serving = OpenAIServing(llm, served_model_name, defaults, reasoning_parser)
 
     @asynccontextmanager
     async def lifespan(app):

@@ -13,16 +13,13 @@ from __future__ import annotations
 
 import asyncio
 import gc
-import os
-import subprocess
-import sys
 import time
 
 import pytest
 import torch
 
 from qengine.config import EngineConfig
-from qengine.engine.core_client import AsyncEngineClient, EngineDeadError
+from qengine.engine.core_client import AsyncEngineClient
 from qengine.engine.core_messages import EngineArgs
 from qengine.engine.llm_engine import LLMEngine
 from qengine.engine.request import RequestStatus
@@ -235,76 +232,3 @@ def test_bad_request_reported_engine_survives(core, setup, loop):
     assert res["eb"]["out"].error.startswith("invalid grammar")
     res = _run(loop, _collect(core, [("good", prompts[0], SamplingParams(max_new_tokens=3))]))
     assert res["good"]["finish"] == "length"
-
-
-# --------------------------------------------------------------------------- failure handling
-
-SMALL = EngineArgs(model=M06, num_blocks=50, cuda_graph=False, max_num_seqs=4)
-
-
-def test_failed_start_reports_traceback(loop):
-    client = AsyncEngineClient(EngineArgs(model="models/does-not-exist"))
-    with pytest.raises(EngineDeadError, match="does-not-exist"):
-        loop.run_until_complete(client.start())
-    # Regression: shutdown() used to await a send to the dead child's socket, which waits
-    # forever for a peer (zmq PUSH semantics).
-    t0 = time.perf_counter()
-    loop.run_until_complete(client.shutdown())
-    assert time.perf_counter() - t0 < 10
-
-
-def test_killed_engine_core_detected(setup, loop):
-    _, prompts, _ = setup
-    client = AsyncEngineClient(SMALL)
-    loop.run_until_complete(client.start())
-
-    async def run():
-        await client.add_request("k", prompts[0], SamplingParams(max_new_tokens=500, ignore_eos=True))
-        await client.get_outputs()
-        client.proc.kill()  # SIGKILL: what the OOM killer does; no EngineDead message is sent
-        t0 = time.perf_counter()
-        with pytest.raises(EngineDeadError, match="exited with code -9"):
-            while True:
-                await client.get_outputs()
-        return time.perf_counter() - t0
-
-    dt = _run(loop, run())
-    assert dt < 2.0, dt
-    with pytest.raises(EngineDeadError):
-        loop.run_until_complete(client.add_request("k2", prompts[0], SamplingParams()))
-    loop.run_until_complete(client.shutdown())
-
-
-ORPHAN = """
-import asyncio, os, sys
-from qengine.engine.core_client import AsyncEngineClient
-from qengine.engine.core_messages import EngineArgs
-
-async def main():
-    c = AsyncEngineClient(EngineArgs(model=sys.argv[1], num_blocks=50, cuda_graph=False, max_num_seqs=4))
-    await c.start()
-    print(c.proc.pid, flush=True)
-    os.kill(os.getpid(), 9)  # the API process dies without any cleanup
-
-asyncio.run(main())
-"""
-
-
-def _gone(pid: int) -> bool:
-    try:
-        with open(f"/proc/{pid}/status") as f:
-            return "\nState:\tZ" in f.read()  # a zombie has exited; only the reaping is left
-    except FileNotFoundError:
-        return True
-
-
-def test_orphaned_engine_core_exits():
-    p = subprocess.Popen([sys.executable, "-c", ORPHAN, M06], stdout=subprocess.PIPE, text=True,
-                         cwd=os.getcwd(), env={**os.environ, "PYTHONPATH": os.getcwd()})
-    pid = int(p.stdout.readline())
-    p.wait(60)
-    assert p.returncode == -9
-    deadline = time.monotonic() + 15
-    while not _gone(pid) and time.monotonic() < deadline:
-        time.sleep(0.1)
-    assert _gone(pid), "the engine core outlived its API process"

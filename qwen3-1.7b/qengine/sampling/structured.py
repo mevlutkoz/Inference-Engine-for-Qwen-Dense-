@@ -74,6 +74,14 @@ class GrammarBackend:
             elif params.grammar is not None:
                 kind = "grammar"
                 g = self.compiler.compile_grammar(params.grammar)
+            elif params.structural_tag is not None:
+                st = params.structural_tag
+                st = json.loads(st) if isinstance(st, str) else st
+                # Name the error after what the user sent: a response format wrapped into a
+                # reasoning tag by the server is still "a regex" to them.
+                inner = _format_kinds(st)
+                kind = inner.pop() if len(inner) == 1 else "structural tag"
+                g = self.compiler.compile_structural_tag(json.dumps(_compact_json_formats(st)))
             else:
                 return None
         except RuntimeError as e:
@@ -94,6 +102,39 @@ class GrammarBackend:
         bm = self.bitmask[:num_rows]
         self._batch.batch_fill_next_token_bitmask(matchers, bm, indices=rows)
         return bm
+
+
+_KIND = {"regex": "regex", "grammar": "grammar", "json_schema": "JSON schema"}
+
+
+def _format_kinds(node) -> set[str]:
+    if isinstance(node, dict):
+        out = {_KIND[node["type"]]} if node.get("type") in _KIND else set()
+        for v in node.values():
+            out |= _format_kinds(v)
+        return out
+    if isinstance(node, list):
+        return set().union(*map(_format_kinds, node)) if node else set()
+    return set()
+
+
+def _compact_json_formats(node):
+    """Replace every {"type": "json_schema"} part of a structural tag with the grammar of the
+    same schema in compact layout (any_whitespace=False), the rule plain json_schema requests
+    use (see matcher). A structural tag's own json_schema format allows any amount of whitespace,
+    and a sampled model can fall into a whitespace loop inside the JSON ("\\n  \\t\\t\\t" until
+    max_tokens: seen with Qwen3-0.6B at T=0.6 in phase 5). The conversion happens here, in the
+    engine core, because the API process does not load XGrammar."""
+    if isinstance(node, dict):
+        if node.get("type") == "json_schema" and "json_schema" in node and node.get("style", "json") == "json":
+            schema = node["json_schema"]
+            ebnf = str(xgr.Grammar.from_json_schema(schema if isinstance(schema, str) else json.dumps(schema),
+                                                    any_whitespace=False))
+            return {"type": "grammar", "grammar": ebnf}
+        return {k: _compact_json_formats(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_compact_json_formats(v) for v in node]
+    return node
 
 
 def apply_bitmask(logits: torch.Tensor, bitmask: torch.Tensor, rows: list[int]) -> None:

@@ -44,6 +44,8 @@ def main(argv=None):
     ap.add_argument("--batch-invariant", action="store_true", help="bit-identical results in any batch (slower)")
     ap.add_argument("--generation-config", choices=["auto", "none"], default="auto",
                     help="auto: sampling defaults from the model's generation_config.json")
+    ap.add_argument("--reasoning-parser", choices=["qwen3", "none"], default="qwen3",
+                    help="qwen3: <think>...</think> goes to the reasoning field; none: left in content")
     ap.add_argument("--log-level", default="warning")
     a = ap.parse_args(argv)
 
@@ -55,7 +57,7 @@ def main(argv=None):
                       batch_invariant=a.batch_invariant)
     name = a.served_model_name or os.path.basename(os.path.normpath(a.model))
     defaults = load_generation_defaults(a.model) if a.generation_config == "auto" else {}
-    app = build_app(AsyncLLM(args), name, defaults)
+    app = build_app(AsyncLLM(args), name, defaults, reasoning_parser=a.reasoning_parser == "qwen3")
     # uvloop: libuv-based event loop (what vLLM runs on). The HTTP parser is h11 (pure Python);
     # httptools would be faster but is another dependency, measured in sub-step 6 first.
     uvicorn.run(app, host=a.host, port=a.port, loop="uvloop", log_level=a.log_level, access_log=False,

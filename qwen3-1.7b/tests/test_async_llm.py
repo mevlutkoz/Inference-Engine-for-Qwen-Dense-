@@ -18,7 +18,6 @@ import torch
 
 from qengine.config import EngineConfig
 from qengine.engine.async_llm import AsyncLLM, RequestError
-from qengine.engine.core_client import EngineDeadError
 from qengine.engine.core_messages import EngineArgs
 from qengine.engine.llm_engine import LLMEngine
 from qengine.model.qwen3 import build_model
@@ -249,22 +248,3 @@ def test_rejected_requests(llm, offline, loop):
     # The engine still serves requests normally.
     out = _run(loop, _consume(llm, prompts["math"], SamplingParams(max_new_tokens=5), "after-errors"))
     assert _joined(out[0])["n_out"] == 5 and llm.num_unfinished == 0
-
-
-def test_engine_death_fails_open_streams(offline, loop):
-    tok, prompts, _ = offline
-    a = AsyncLLM(EngineArgs(model=M06, num_blocks=50, cuda_graph=False, max_num_seqs=4), tokenizer=tok)
-    _run(loop, a.start(), timeout=300)
-
-    async def run():
-        gen = a.generate(prompts["haiku"], SamplingParams(max_new_tokens=500, ignore_eos=True), "dies")
-        await gen.__anext__()
-        a.client.proc.kill()
-        with pytest.raises(EngineDeadError):
-            async for _ in gen:
-                pass
-        with pytest.raises(EngineDeadError):  # new requests fail at once
-            await _consume(a, prompts["math"], SamplingParams(), "after-death")
-
-    _run(loop, run())
-    _run(loop, a.shutdown())

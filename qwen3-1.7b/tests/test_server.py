@@ -330,3 +330,72 @@ def test_disconnected_non_stream_request_aborts(server):
     with pytest.raises(httpx.ReadTimeout):
         httpx.post(f"{server}/v1/chat/completions", json=body, timeout=1.0)  # gives up after 1 s
     assert _wait_idle(server) < 1.0
+
+
+# --------------------------------------------------------------------- reasoning (sub-step 4)
+
+THINK_Q = [{"role": "user", "content": "What is 17 * 23?"}]
+QWEN_SAMPLING = dict(temperature=0.6, top_p=0.95, top_k=20)  # the server's generation_config defaults
+
+
+def _split_raw(raw: str):
+    """What the reasoning parser must produce from the raw output text."""
+    assert raw.startswith("<think>") and "</think>" in raw, raw[:200]
+    i = raw.index("</think>")
+    return raw[len("<think>"):i].strip("\n"), raw[i + len("</think>"):].lstrip("\n")
+
+
+def test_reasoning_is_split_from_the_answer(client, offline):
+    tok, eng = offline
+    ids = tok.encode_chat(THINK_Q, enable_thinking=True)
+    raw = _ref(eng, ids, SamplingParams(max_new_tokens=1500, seed=1, **QWEN_SAMPLING))
+    assert raw.finish_reason == "eos"
+    exp_r, exp_c = _split_raw(raw.text)
+    assert exp_r and exp_c
+    kw = dict(model=NAME, messages=THINK_Q, max_tokens=1500, seed=1)
+    m = client.chat.completions.create(**kw).choices[0].message
+    assert m.model_extra["reasoning"] == exp_r and m.model_extra["reasoning_content"] == exp_r
+    assert m.content == exp_c
+    r = c = ""
+    for ch in client.chat.completions.create(**kw, stream=True):
+        if ch.choices:
+            d = ch.choices[0].delta
+            assert d.model_extra.get("reasoning") == d.model_extra.get("reasoning_content")
+            r += d.model_extra.get("reasoning") or ""
+            c += d.content or ""
+    assert (r, c) == (exp_r, exp_c)
+
+
+def test_reasoning_off_truncated_and_hidden(client, offline):
+    tok, eng = offline
+    # enable_thinking=False: the template pre-fills an empty think block, all output is content.
+    m = client.chat.completions.create(model=NAME, messages=THINK_Q, max_tokens=50, temperature=0,
+                                       extra_body=NO_THINK).choices[0].message
+    assert m.model_extra["reasoning"] is None
+    assert m.content == _ref(eng, _chat_ids(tok, THINK_Q[0]["content"]), SamplingParams(max_new_tokens=50)).text
+    # Cut off while thinking: the reasoning so far, no content.
+    r = client.chat.completions.create(model=NAME, messages=THINK_Q, max_tokens=12, seed=1)
+    assert r.choices[0].finish_reason == "length" and r.choices[0].message.content is None
+    raw = _ref(eng, tok.encode_chat(THINK_Q, enable_thinking=True),
+               SamplingParams(max_new_tokens=12, seed=1, **QWEN_SAMPLING)).text
+    assert r.choices[0].message.model_extra["reasoning"] == raw[len("<think>"):].strip("\n")
+    # include_reasoning=False drops it, the answer stays.
+    full = client.chat.completions.create(model=NAME, messages=THINK_Q, max_tokens=1500, seed=1)
+    hidden = client.chat.completions.create(model=NAME, messages=THINK_Q, max_tokens=1500, seed=1,
+                                            extra_body={"include_reasoning": False})
+    assert hidden.choices[0].message.model_extra["reasoning"] is None
+    assert hidden.choices[0].message.content == full.choices[0].message.content
+
+
+def test_json_schema_applies_after_thinking(client):
+    """With thinking on, the schema constrains only the answer: the model still reasons first."""
+    schema = Person.model_json_schema()
+    for seed in range(4):
+        r = client.chat.completions.create(
+            model=NAME, messages=[{"role": "user", "content": "Invent a person living in Turkey. Reply in JSON."}],
+            max_tokens=2000, seed=seed,
+            response_format={"type": "json_schema", "json_schema": {"name": "person", "schema": schema}})
+        c = r.choices[0]
+        assert c.finish_reason == "stop", c
+        assert c.message.model_extra["reasoning"]  # it did think
+        Person.model_validate_json(c.message.content)

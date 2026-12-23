@@ -65,6 +65,11 @@ class AsyncEngineClient:
         self._in_sync = zmq.Socket.shadow(self._in.underlying)
         self._out = self._ctx.socket(zmq.PULL)
         self._out.bind(out_addr)
+        # LINGER 0: on close, drop unsent messages at once. The default (wait forever for a peer
+        # to take them) made the process hang at exit when a start had failed and the sockets
+        # were never closed (found in sub-step 4); a message for a dead engine is worthless.
+        for sock in (self._in, self._out):
+            sock.setsockopt(zmq.LINGER, 0)
         mp = multiprocessing.get_context("spawn")
         # daemon: if this process exits normally, multiprocessing terminates the child too. (A
         # SIGKILL runs no cleanup; for that the child watches its parent pid, see core.py.)

@@ -59,6 +59,9 @@ class SamplingParams:
     json_schema: dict | str | None = None
     regex: str | None = None
     grammar: str | None = None
+    # An XGrammar structural tag (dict or JSON text): a sequence of free and constrained parts,
+    # e.g. free reasoning up to "</think>", then a JSON schema (phase 5, qengine/server/reasoning.py).
+    structural_tag: dict | str | None = None
     # Return log-probabilities: None = off; N = the sampled token's raw logprob and rank plus the
     # N most likely tokens (0 <= N <= 20). See qengine/sampling/logprobs.py.
     logprobs: int | None = None
@@ -90,8 +93,8 @@ class SamplingParams:
         self.stop_token_ids = list(self.stop_token_ids)
         if not all(type(t) is int and t >= 0 for t in self.stop_token_ids):
             raise ValueError(f"stop_token_ids must be non-negative ints, got {self.stop_token_ids!r}")
-        if sum(x is not None for x in (self.json_schema, self.regex, self.grammar)) > 1:
-            raise ValueError("set at most one of json_schema, regex, grammar")
+        if sum(x is not None for x in (self.json_schema, self.regex, self.grammar, self.structural_tag)) > 1:
+            raise ValueError("set at most one of json_schema, regex, grammar, structural_tag")
         if self.structured and self.min_tokens:
             # Once the grammar is complete only EOS is legal; min_tokens would forbid it too.
             raise ValueError("min_tokens cannot be combined with structured output")
@@ -106,7 +109,8 @@ class SamplingParams:
 
     @property
     def structured(self) -> bool:
-        return self.json_schema is not None or self.regex is not None or self.grammar is not None
+        return (self.json_schema is not None or self.regex is not None or self.grammar is not None
+                or self.structural_tag is not None)
 
     @property
     def has_penalties(self) -> bool:

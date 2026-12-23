@@ -26,6 +26,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from qengine.sampling.params import SamplingParams
+from qengine.server.reasoning import reasoning_structural_tag
 
 MAX_TOP_LOGPROBS = 20
 
@@ -105,6 +106,7 @@ class ChatCompletionRequest(_SamplingFields):
     tool_choice: Any = None
     parallel_tool_calls: bool | None = None
     chat_template_kwargs: dict[str, Any] | None = None
+    include_reasoning: bool = True  # vLLM extension: False drops the reasoning from the response
 
     @model_validator(mode="after")
     def _check_chat(self):
@@ -155,8 +157,14 @@ def message_dicts(messages: list[ChatMessage]) -> list[dict]:
 
 
 def to_sampling_params(req: ChatCompletionRequest | CompletionRequest, defaults: dict, prompt_len: int,
-                       max_model_len: int, num_logprobs: int | None) -> SamplingParams:
-    """Map the request to SamplingParams. Raises ValueError for an invalid combination."""
+                       max_model_len: int, num_logprobs: int | None,
+                       reasoning_state: str = "closed") -> SamplingParams:
+    """Map the request to SamplingParams. Raises ValueError for an invalid combination.
+
+    reasoning_state (chat with a reasoning parser, see qengine/server/reasoning.py): unless it is
+    "closed", the model may think first, so a response format must constrain only the answer
+    after "</think>": it becomes a structural tag (free reasoning, then the format). Constraining
+    the whole output would forbid the model from thinking at all."""
     max_tokens = getattr(req, "max_completion_tokens", None) or req.max_tokens
     room = max_model_len - prompt_len
     if max_tokens is None:
@@ -185,6 +193,16 @@ def to_sampling_params(req: ChatCompletionRequest | CompletionRequest, defaults:
         json_schema, regex, grammar = so.json_, so.regex, so.grammar
         if isinstance(json_schema, str):
             json_schema = json.loads(json_schema)
+    structural_tag = None
+    if reasoning_state != "closed" and (json_schema is not None or regex is not None or grammar is not None):
+        if json_schema is not None:
+            fmt = {"type": "json_schema", "json_schema": json_schema}
+        elif regex is not None:
+            fmt = {"type": "regex", "pattern": regex}
+        else:
+            fmt = {"type": "grammar", "grammar": grammar}
+        structural_tag = reasoning_structural_tag(fmt, reasoning_state)
+        json_schema = regex = grammar = None
     return SamplingParams(
         max_new_tokens=max_tokens,
         ignore_eos=req.ignore_eos,
@@ -201,6 +219,6 @@ def to_sampling_params(req: ChatCompletionRequest | CompletionRequest, defaults:
         include_stop_str_in_output=req.include_stop_str_in_output,
         stop_token_ids=list(req.stop_token_ids or []),
         skip_special_tokens=req.skip_special_tokens,
-        json_schema=json_schema, regex=regex, grammar=grammar,
+        json_schema=json_schema, regex=regex, grammar=grammar, structural_tag=structural_tag,
         logprobs=num_logprobs,
     )
