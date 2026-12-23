@@ -331,3 +331,14 @@ process, called by our own scripts. What is missing for real use:
       criterion 3); a non-streaming request abandoned by its client is aborted.
     - 6 of 6 mutants caught. The 6th (usage of n > 1 samples) survived at first; a test was
       added for it.
+- Fix after sub-step 3: the full suite run after the sub-step 3 commit (72dba11) had 2 failures, and
+  the commit was made anyway. That was my error: the command chained the commit after `tail`, so
+  it never checked the result. Both failures were tests that expected "KV pool" errors, which
+  `fit_max_model_len` now turns into max_model_len errors. Looking for other requests the engine
+  core can reject exposed a real bug: XGrammar raises RuntimeError for an invalid regex, JSON
+  schema or EBNF, and `EngineCore.handle` caught only ValueError. One such request killed the
+  engine core, i.e. the server for every user. The fix:
+  - `GrammarBackend.matcher` raises ValueError("invalid regex: ...") (HTTP 400);
+  - `EngineCore.handle` reports any exception from `add_request` to that request only.
+  Tests now send invalid grammars at all three levels (engine core, AsyncLLM, HTTP). Full suite:
+  441 passed.

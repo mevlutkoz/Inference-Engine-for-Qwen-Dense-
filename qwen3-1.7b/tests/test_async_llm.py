@@ -229,8 +229,8 @@ def test_closing_the_generator_aborts(llm, offline, loop):
 
 def test_rejected_requests(llm, offline, loop):
     tok, prompts, eng = offline
-    with pytest.raises(RequestError, match="KV pool"):
-        _run(loop, _consume(llm, [100] * 5000, SamplingParams(), "too-big"))
+    with pytest.raises(RequestError, match="invalid regex"):  # found by the engine core (XGrammar)
+        _run(loop, _consume(llm, prompts["math"], SamplingParams(regex="(unclosed"), "bad-regex"))
     with pytest.raises(ValueError, match="empty prompt"):
         _run(loop, _consume(llm, [], SamplingParams(), "empty"))
     with pytest.raises(ValueError, match="limit"):

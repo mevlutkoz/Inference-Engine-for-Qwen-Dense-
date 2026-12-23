@@ -221,9 +221,18 @@ def test_abort_through_process_frees_all_blocks(core, setup, loop):
 
 def test_bad_request_reported_engine_survives(core, setup, loop):
     _, prompts, _ = setup
-    huge = [100] * (CFG["num_blocks"] * 16 + 10)  # longer than the whole KV pool
+    # Longer than the whole KV pool, hence than max_model_len, which the engine core lowers to
+    # what the pool holds (fit_max_model_len).
+    huge = [100] * (CFG["num_blocks"] * 16 + 10)
     res = _run(loop, _collect(core, [("bad", huge, SamplingParams())]))
-    assert res["bad"]["finish"] == "error" and "KV pool" in res["bad"]["out"].error
+    assert res["bad"]["finish"] == "error" and "max_model_len" in res["bad"]["out"].error
+    # Grammars XGrammar cannot compile: each one used to kill the engine core (RuntimeError).
+    bad = {"re": SamplingParams(regex="(unclosed"), "js": SamplingParams(json_schema={"type": "nonsense"}),
+           "eb": SamplingParams(grammar="root ::= undefined_rule")}
+    res = _run(loop, _collect(core, [(k, prompts[0], p) for k, p in bad.items()]))
+    assert res["re"]["out"].error.startswith("invalid regex")
+    assert res["js"]["out"].error.startswith("invalid JSON schema")
+    assert res["eb"]["out"].error.startswith("invalid grammar")
     res = _run(loop, _collect(core, [("good", prompts[0], SamplingParams(max_new_tokens=3))]))
     assert res["good"]["finish"] == "length"
 

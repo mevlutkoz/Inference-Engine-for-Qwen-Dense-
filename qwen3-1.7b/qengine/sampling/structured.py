@@ -63,15 +63,27 @@ class GrammarBackend:
                                    pin_memory=True)
 
     def matcher(self, params) -> xgr.GrammarMatcher | None:
-        if params.json_schema is not None:
-            schema = params.json_schema if isinstance(params.json_schema, str) else json.dumps(params.json_schema)
-            g = self.compiler.compile_json_schema(schema, any_whitespace=False)
-        elif params.regex is not None:
-            g = self.compiler.compile_regex(params.regex)
-        elif params.grammar is not None:
-            g = self.compiler.compile_grammar(params.grammar)
-        else:
-            return None
+        try:
+            if params.json_schema is not None:
+                kind = "JSON schema"
+                schema = params.json_schema if isinstance(params.json_schema, str) else json.dumps(params.json_schema)
+                g = self.compiler.compile_json_schema(schema, any_whitespace=False)
+            elif params.regex is not None:
+                kind = "regex"
+                g = self.compiler.compile_regex(params.regex)
+            elif params.grammar is not None:
+                kind = "grammar"
+                g = self.compiler.compile_grammar(params.grammar)
+            else:
+                return None
+        except RuntimeError as e:
+            # XGrammar reports a bad regex / schema / EBNF as RuntimeError("[time] file.cc:N:
+            # message"). It is the caller's mistake, so it becomes a ValueError (HTTP 400) with
+            # the message part only. Found in phase 5: before this, one bad regex killed the
+            # engine core, i.e. the server for every user.
+            msg = str(e).strip().splitlines()[0]
+            msg = msg.split(": ", 1)[1] if msg.startswith("[") and ": " in msg else msg
+            raise ValueError(f"invalid {kind}: {msg}") from None
         return xgr.GrammarMatcher(g)
 
     def fill(self, matchers: list, rows: list[int], num_rows: int) -> torch.Tensor:

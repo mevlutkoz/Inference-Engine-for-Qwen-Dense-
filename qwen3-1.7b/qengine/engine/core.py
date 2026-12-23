@@ -45,11 +45,14 @@ class EngineCore:
         if isinstance(msg, AddRequest):
             try:
                 self.engine.add_request(msg.prompt_ids, msg.params, msg.request_id)
-            except ValueError as e:
+            except Exception as e:
                 # A bad request must not kill the engine: report it to its owner only. (The API
-                # process validates first; this catches what only the engine knows, e.g. a
-                # prompt longer than the KV pool.)
-                return [EngineCoreOutput(msg.request_id, [], finish_reason="error", error=str(e))]
+                # process validates first; this catches what only the engine knows, e.g. a regex
+                # XGrammar cannot compile.) Any exception, not just ValueError: add_request does
+                # no GPU work and puts the request in the queue only after every check, so a
+                # failure leaves the engine as it was, while a crash would end the server for all.
+                return [EngineCoreOutput(msg.request_id, [], finish_reason="error",
+                                         error=str(e) if isinstance(e, ValueError) else f"{type(e).__name__}: {e}")]
         elif isinstance(msg, AbortRequests):
             self.engine.abort(msg.request_ids)
         return []

@@ -289,6 +289,8 @@ def test_errors_use_openai_format(server, client):
         client.completions.create(model=NAME, prompt="x", echo=True)
     with pytest.raises(openai.BadRequestError):
         client.completions.create(model=NAME, prompt=[10**7])
+    with pytest.raises(openai.BadRequestError, match="invalid regex"):  # used to kill the engine core
+        client.chat.completions.create(model=NAME, messages=msgs, extra_body={"structured_outputs": {"regex": "(x"}})
     r = httpx.post(f"{server}/v1/chat/completions", content=b"{not json", headers={"content-type": "application/json"})
     assert r.status_code == 400 and r.json()["error"]["code"] == 400
     # The server is still healthy and serving.
