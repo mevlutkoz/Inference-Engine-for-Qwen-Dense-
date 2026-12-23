@@ -20,6 +20,25 @@ from tokenizers import Tokenizer
 from qengine.tokenizer.chat_template import render_chat
 
 
+def _byte_decoder() -> dict[str, int]:
+    """Inverse of GPT-2's byte -> printable character table used by byte-level BPE vocabularies:
+    printable ASCII and Latin-1 bytes stand for themselves, the other 68 bytes are shifted to
+    U+0100 and up (so a space, byte 32, becomes U+0120 'Ġ')."""
+    keep = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) \
+        + list(range(ord("®"), ord("ÿ") + 1))
+    chars, n = {}, 0
+    for b in range(256):
+        if b in keep:
+            chars[b] = chr(b)
+        else:
+            chars[b] = chr(256 + n)
+            n += 1
+    return {c: b for b, c in chars.items()}
+
+
+_BYTE_DECODER = _byte_decoder()
+
+
 class Qwen3Tokenizer:
     def __init__(self, model_dir: str | Path):
         model_dir = Path(model_dir)
@@ -39,10 +58,29 @@ class Qwen3Tokenizer:
         with open(model_dir / "generation_config.json") as f:
             eos = json.load(f)["eos_token_id"]
         self.eos_token_ids: frozenset[int] = frozenset(eos if isinstance(eos, list) else [eos])
+        self._added = set(self._tok.get_added_tokens_decoder())  # ids of added/special tokens
+        self._bytes_cache: dict[int, bytes] = {}
 
     @property
     def vocab_size(self) -> int:
         return self._tok.get_vocab_size(with_added_tokens=True)
+
+    def token_bytes(self, token_id: int) -> bytes:
+        """The raw bytes a token stands for (OpenAI logprobs report them: a token can hold half
+        of a UTF-8 character, which only bytes can represent). Byte-level BPE stores each byte
+        as a printable stand-in character (GPT-2's table, e.g. a space is 'Ġ'); added tokens
+        such as <|im_end|> are stored as their literal text."""
+        b = self._bytes_cache.get(token_id)
+        if b is None:
+            piece = self._tok.id_to_token(token_id)
+            if piece is None:
+                raise ValueError(f"unknown token id {token_id}")
+            if token_id in self._added:
+                b = piece.encode("utf-8")
+            else:
+                b = bytes(_BYTE_DECODER[c] for c in piece)
+            self._bytes_cache[token_id] = b
+        return b
 
     def token_to_id(self, token: str) -> int | None:
         return self._tok.token_to_id(token)

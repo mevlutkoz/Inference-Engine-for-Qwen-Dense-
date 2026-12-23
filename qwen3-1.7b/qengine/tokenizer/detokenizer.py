@@ -35,8 +35,9 @@ harder than calling decode() on each token.
    include_stop_str_in_output nothing is cut before the end of a stop string, so nothing is
    held back.
 
-Today the engine loop runs this after each step. vLLM runs it in the API server process, which
-then tells the engine to abort the request; phase 5 can move this class there unchanged.
+Two users: the in-process LLMEngine runs it after each step (offline mode), and since phase 5
+the API process runs it on the engine core's token stream (qengine/engine/async_llm.py, the
+vLLM V1 split), aborting the engine request when a stop string matches.
 """
 
 from __future__ import annotations

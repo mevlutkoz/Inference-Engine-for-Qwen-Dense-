@@ -133,8 +133,11 @@ process, called by our own scripts. What is missing for real use:
     `chat_template_kwargs.enable_thinking`, `structured_outputs` (regex, grammar).
   - Defaults come from the model's `generation_config.json` (temperature 0.6, top-p 0.95,
     top-k 20), as vLLM does.
-- `n > 1` fans out into n engine requests. They share the prompt, so prefix caching computes the
-  prompt once.
+- `n > 1` fans out into n engine requests (with a seed, sample i uses seed + i, as vLLM does).
+  Correction found in sub-step 2: the n requests are admitted in the same step, and a block
+  enters the prefix cache only after the step that computed it, so each sample prefills the
+  prompt itself (vLLM V1 behaves the same way). Only later requests with the same prompt hit
+  the cache.
 - Errors use the OpenAI error shape. Examples: 400 for a prompt longer than `max_model_len`, 400 for
   invalid parameters (from `SamplingParams` validation).
 - **Out of scope** (documented as limitations): `echo` / prompt logprobs, `best_of`, embeddings,
@@ -286,3 +289,17 @@ process, called by our own scripts. What is missing for real use:
   - `benchmarks/ipc_bench.py`: msgspec is 4-9x faster than pickle. One step's message for 64
     requests: 2.3 µs encode, 6.6 µs decode. Round trip between processes: 50 µs (R=1) to 131 µs
     (R=64 with 5 logprobs).
+- Sub-step 2 (AsyncLLM):
+  - `qengine/engine/async_llm.py`: `AsyncLLM.generate()` (async generator of `RequestOutput`
+    deltas), one output-loop task, per-request `_Seq` with the phase 4 `IncrementalDetokenizer`;
+    a stop string finishes the request here and sends `AbortRequests` to the engine core. If the
+    consumer falls behind, the deltas that piled up are merged into one (fewer SSE events under
+    load, as vLLM's RequestOutputCollector does). `n > 1` fans out to `<id>-<i>` with seed + i.
+    Cancellation: the generator's `finally` aborts all unfinished sub-requests.
+  - `Qwen3Tokenizer.token_bytes(id)`: raw bytes of a token (GPT-2 byte table inverted; added
+    tokens as literal text), for the OpenAI logprobs `bytes` field. All 151,669 ids decode.
+  - Tests (8): streamed text/ids/finish/stop reasons/logprobs equal to the offline engine for 31
+    concurrent requests, including 16 stop-string cases (cut and include); stop string aborts
+    the engine request; n = 3 seeded samples equal individual runs with seed + i; merged deltas
+    for a slow consumer; cancelled tasks and closed generators free their blocks; rejected
+    requests; engine death fails open streams. 6 of 6 mutants caught.
