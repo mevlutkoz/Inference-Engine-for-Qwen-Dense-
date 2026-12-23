@@ -420,6 +420,7 @@ def build_app(llm: AsyncLLM, served_model_name: str, defaults: dict, reasoning_p
                   f"{1 - s.num_free_blocks / s.num_blocks:.6f}")
         else:  # no step has run yet
             gauge("kv_blocks_total", "Usable KV blocks.", llm.ready.num_blocks)
+        lines += llm.metrics.render()
         return PlainTextResponse("\n".join(lines) + "\n")
 
     @app.post("/v1/chat/completions")

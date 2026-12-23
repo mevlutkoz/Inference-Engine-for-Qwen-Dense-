@@ -90,8 +90,10 @@ def run(eng, prompts, C, params=None):
     wall = time.perf_counter() - t0
     ttft = [s[0] - a for a, s in done]
     itl = [b - a for _, s in done for a, b in zip(s, s[1:])]
+    # phase 5: TPOT per request, as vLLM defines it (first to last token / (tokens - 1))
+    tpot = [(s[-1] - s[0]) / (len(s) - 1) for _, s in done if len(s) > 1]
     ctx = statistics.mean(len(p) for p in prompts) + NEW / 2
-    return wall, ttft, itl, sum(len(s) for _, s in done), ctx, steps
+    return wall, ttft, itl, sum(len(s) for _, s in done), ctx, steps, tpot
 
 
 def pct(xs, q):
@@ -108,6 +110,8 @@ def main():
                     help="phase 4: qwen3 = temperature 0.6, top-k 20, top-p 0.95 (Qwen3's recommended settings)")
     ap.add_argument("--text", action="store_true",
                     help="phase 4: engine with a tokenizer (detokenization) and a stop string that never matches")
+    ap.add_argument("--no-stop", action="store_true",
+                    help="phase 5: with --text, no stop string (the HTTP benchmark's default workload)")
     ap.add_argument("--max-batched-tokens", type=int, default=2048, help="token budget per step")
     ap.add_argument("--concurrency", default=",".join(map(str, CONCURRENCY)))
     args = ap.parse_args()
@@ -129,13 +133,14 @@ def main():
         n = max(8, 4 * C)
         sampling = dict(temperature=0.6, top_k=20, top_p=0.95) if args.sampling == "qwen3" else {}
         params = SamplingParams(max_new_tokens=NEW, ignore_eos=True, logprobs=args.logprobs, **sampling,
-                                stop=["@@never@@ </answer>"] if args.text else [])
+                                stop=["@@never@@ </answer>"] if args.text and not args.no_stop else [])
         run(eng, make_prompts(tok, n, seed=1000 + C), C, params)  # warmup (other prompts)
         torch.cuda.reset_peak_memory_stats()
-        walls, tputs, ttft, itl, steps = [], [], [], [], []
+        walls, tputs, ttft, itl, steps, tpot = [], [], [], [], [], []
         for i in range(RUNS):
             prompts = make_prompts(tok, n, seed=C * 10 + i)
-            wall, t, g, ntok, ctx, st = run(eng, prompts, C, params)
+            wall, t, g, ntok, ctx, st, tp = run(eng, prompts, C, params)
+            tpot += tp
             steps += st
             walls.append(wall)
             tputs.append(ntok / wall)
@@ -146,6 +151,7 @@ def main():
         row = {"concurrency": C, "requests": n, "throughput_tok_s": tput, "runs_tok_s": tputs,
                "ttft_p50_ms": pct(ttft, .5) * 1e3, "ttft_p99_ms": pct(ttft, .99) * 1e3,
                "itl_p50_ms": pct(itl, .5) * 1e3, "itl_p99_ms": pct(itl, .99) * 1e3,
+               "tpot_p50_ms": pct(tpot, .5) * 1e3, "tpot_p99_ms": pct(tpot, .99) * 1e3,
                "avg_context": ctx, "ceiling_tok_s": ceiling, "pct_of_ceiling": tput / ceiling,
                "peak_gib": torch.cuda.max_memory_allocated() / 2**30,
                "preemptions": eng.scheduler.num_preemptions}
@@ -171,6 +177,7 @@ def main():
               f"{row['pct_of_ceiling']:.1%} of ceiling {ceiling:.0f})  "
               f"TTFT p50 {row['ttft_p50_ms']:6.1f} p99 {row['ttft_p99_ms']:6.1f} ms  "
               f"ITL p50 {row['itl_p50_ms']:5.2f} p99 {row['itl_p99_ms']:6.2f} ms  "
+              f"TPOT p50 {row['tpot_p50_ms']:5.2f} ms  "
               f"peak {row['peak_gib']:.2f} GiB", flush=True)
     out = ROOT / f"benchmarks/results/serving_{label}.json"
     out.write_text(json.dumps({"kv_blocks": eng.cache.pool.num_blocks, "max_batched_tokens": args.max_batched_tokens,

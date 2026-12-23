@@ -399,3 +399,16 @@ process, called by our own scripts. What is missing for real use:
     hold-back of the closing tag; the whitespace bug; tools not shown to the model; finish_reason
     left as "stop"; tool_choice "none" still enforced; no thinking before calls; old graph
     buffer size.
+- Sub-step 6 (metrics, load benchmark, phase end):
+  - `/metrics` gained hand-written TTFT / ITL / E2E histograms and token / finish counters,
+    measured in the API process (AsyncLLM output loop). The ITL buckets get extra edges below
+    10 ms, since vLLM's first ITL edge (10 ms) would not resolve one decode step of this engine.
+  - `benchmarks/serve_bench.py` (closed loop and Poisson, vLLM definitions). Finding: the first
+    HTTP measurement showed TTFT 69 ms vs 31.5 ms in-process. The server-side histogram showed
+    the engine part was normal, and a probe without the stop string gave 12 ms of overhead-free
+    TTFT. The cause was the stop-string hold-back (len(stop) - 1 characters, phase 4), not the
+    API layer; the in-process benchmark stamps tokens, not text. The overhead comparison
+    therefore uses no stop string (`--no-stop` added to serving_bench.py), and the stop string
+    effect is reported separately.
+  - Criterion 5 is met (interleaved A/B): +0.6% TPOT, +0.85 ms TTFT at C=1, 99.8% throughput at
+    C=64. No nsys look was needed.

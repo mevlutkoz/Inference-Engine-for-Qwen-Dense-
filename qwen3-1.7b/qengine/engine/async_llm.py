@@ -33,10 +33,12 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import time
 from collections.abc import AsyncIterator
 
 from qengine.engine.core_client import AsyncEngineClient, EngineDeadError
 from qengine.engine.core_messages import EngineArgs, EngineCoreOutput, SchedulerStats
+from qengine.engine.metrics import ServingMetrics
 from qengine.sampling.outputs import TokenLogprob
 from qengine.sampling.params import SamplingParams
 from qengine.tokenizer import Qwen3Tokenizer
@@ -76,8 +78,10 @@ class RequestOutput:
 class _Seq:
     """API-side state of one engine request."""
 
-    def __init__(self, request_id, index, queue, tokenizer, params, prompt_len):
+    def __init__(self, request_id, index, queue, tokenizer, params, prompt_len, metrics, arrival):
         self.request_id = request_id
+        self.metrics = metrics
+        self.arrival = self.last_time = arrival
         self.index = index
         self.queue = queue
         self.params = params
@@ -86,7 +90,7 @@ class _Seq:
         self.num_output = 0
         self.stopped = False  # a stop string matched here; the engine has not been told yet
 
-    def process(self, o: EngineCoreOutput) -> RequestOutput:
+    def process(self, o: EngineCoreOutput, now: float) -> RequestOutput:
         n_new = 0
         finish_reason, stop_reason = None, None
         for k, t in enumerate(o.new_token_ids):
@@ -102,6 +106,14 @@ class _Seq:
         if finish_reason is None and o.finish_reason is not None:
             finish_reason, stop_reason = o.finish_reason, o.stop_reason
         finished = finish_reason is not None
+        m = self.metrics
+        if n_new:
+            (m.ttft if self.num_output == 0 else m.itl).observe(now - self.last_time)
+            self.last_time = now
+            m.generation_tokens += n_new
+        if finished:
+            m.e2e.observe(now - self.arrival)
+            m.finished[finish_reason] += 1
         self.num_output += n_new
         lps = None
         if self.params.logprobs is not None:
@@ -118,6 +130,7 @@ class AsyncLLM:
         self.tokenizer = tokenizer or Qwen3Tokenizer(args.model)
         self.client = AsyncEngineClient(args)
         self.stats: SchedulerStats | None = None  # from the latest engine step
+        self.metrics = ServingMetrics()
         self.ready = None
         self._seqs: dict[str, _Seq] = {}
         self._loop_task: asyncio.Task | None = None
@@ -145,6 +158,7 @@ class AsyncLLM:
         try:
             while True:
                 outs = await self.client.get_outputs()
+                now = time.monotonic()  # one receive time for the whole step's outputs
                 self.stats = outs.stats
                 to_abort = []
                 for o in outs.outputs:
@@ -155,7 +169,7 @@ class AsyncLLM:
                         del self._seqs[o.request_id]
                         s.queue.put_nowait(RequestError(o.error))
                         continue
-                    out = s.process(o)
+                    out = s.process(o, now)
                     if out.finished:
                         del self._seqs[o.request_id]
                         if s.stopped and o.finish_reason is None:
@@ -186,11 +200,13 @@ class AsyncLLM:
         if any(r in self._seqs for r in rids):
             raise ValueError(f"request id {request_id!r} is already in use")
         queue: asyncio.Queue = asyncio.Queue()
+        arrival = time.monotonic()
         for i, rid in enumerate(rids):
             p = params
             if n > 1 and params.seed is not None:
                 p = dataclasses.replace(params, seed=(params.seed + i) % 2**64)
-            self._seqs[rid] = _Seq(rid, i, queue, self.tokenizer, p, len(prompt_ids))
+            self._seqs[rid] = _Seq(rid, i, queue, self.tokenizer, p, len(prompt_ids), self.metrics, arrival)
+            self.metrics.prompt_tokens += len(prompt_ids)
         try:
             for rid in rids:
                 await self.client.add_request(rid, prompt_ids, self._seqs[rid].params)

@@ -594,3 +594,45 @@ Detokenization on the CPU: 0.94 µs per token, or 1.38 µs with 2 stop strings.
 | top-k/top-p bs=1 / B=64 | <= 3% / <= 5% | +0.7% / +2.6% (Qwen3); top-p only +0.8% / +1.8% |
 | JSON ITL bs=1 | <= 10% | +0.6% |
 | peak VRAM | report | 5.91-5.99 GiB |
+
+## Phase 5: API server (2026-12-23)
+
+Qwen3-1.7B, AC power, balanced profile, KV pool 1313 blocks, token budget 2048, max 64 sequences,
+decode CUDA graphs, prefix caching. Workload of `serving_bench.py`: prompts 64-512 tokens, 128
+output tokens (ignore_eos), greedy, detokenized. HTTP: `benchmarks/serve_bench.py` against
+`scripts/serve.py`, prompts as token ids to `/v1/completions`, SSE; times measured by the client.
+1 warmup + 5 runs, median; runs interleaved HTTP A1, in-process B1, HTTP A2, in-process B2.
+
+**API overhead (success criterion 5):**
+
+| C | metric | in-process B1 / B2 | HTTP A1 / A2 | difference | limit |
+|---|---|---|---|---|---|
+| 1 | TPOT p50 | 10.13 / 10.14 ms | 10.20 / 10.19 ms | +0.6% | ≤ +3% |
+| 1 | TTFT p50 | 31.7 / 31.9 ms | 32.5 / 32.8 ms | +0.85 ms | ≤ +5 ms |
+| 1 | throughput | 97.4 / 97.0 tok/s (91.7 / 91.3% of ceiling) | 96.7 / 96.8 tok/s | -0.5% | - |
+| 64 | throughput | 1788.1 / 1787.2 tok/s | 1781.8 / 1788.8 tok/s | 99.8% | ≥ 95% |
+| 64 | TTFT p50 / p99 | 682.0 / 3054 ms | 684.3 / 3066 ms | +2 ms | - |
+| 64 | ITL p50 / p99 | 17.65 / 175.7 ms | 17.67 / 176.2 ms | ~0 | - |
+
+Stop string effect (HTTP, C=1): with a 19-character stop string that never matches, TTFT p50 of
+the first *visible text* is 69.5 ms (p99 175.1) instead of 32.5 ms: the detokenizer holds back
+len(stop) - 1 characters (phase 4 rule, as vLLM). TPOT is not affected (9.88 ms).
+
+**Open loop, Poisson arrivals, 200 requests (HTTP):**
+
+| rate | throughput | TTFT p50 / p99 | TPOT p50 / p99 | ITL p50 / p99 | E2E p50 |
+|---|---|---|---|---|---|
+| 4 req/s | 493.2 tok/s | 37.4 / 103.2 ms | 12.09 / 13.93 ms | 11.23 / 41.38 ms | 1576.7 ms |
+| 10 req/s | 1173.3 tok/s | 48.1 / 137.8 ms | 16.48 / 20.02 ms | 13.36 / 57.13 ms | 2164.7 ms |
+
+**IPC (`benchmarks/ipc_bench.py`):** msgspec encode/decode 0.2/0.4 µs (1 output), 2.3/6.6 µs (64),
+8.1/23.2 µs (64 with 5 logprobs) vs pickle 1.8/1.4, 13.3/10.6, 50.2/35.1 µs; ZMQ round trip p50
+49.9 / 68.9 / 130.6 µs.
+
+**Memory:** engine core process 6584 MiB in nvidia-smi (CUDA context included); torch peak in the
+in-process runs 5.91-5.97 GiB (phase 4: 5.91-5.99); API process 0 MiB.
+
+**Tool calls (criterion 4):** 176/176 valid at T=1.0 (0.6B, 36 requests x n=4).
+
+Results: `benchmarks/results/serve_phase5_http_a{1,2}.json`, `serving_phase5_inproc_b{1,2}.json`,
+`serve_phase5_poisson_r{4,10}.json`, `serve_phase5_http_stop_c1.json`, `ipc_phase5.json`.

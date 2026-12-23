@@ -552,3 +552,27 @@ def test_sampled_tool_calls_are_always_valid(server):
                 total += 1
     assert total >= 100, total
     print(f"\n{total} sampled tool calls, all valid")
+
+
+# ----------------------------------------------------------------------- metrics (sub-step 6)
+
+def test_metrics_histograms_and_counters(server, client, offline):
+    tok, _ = offline
+    q = "Count from one to fifty."
+    before = _metrics(server)
+    client.chat.completions.create(model=NAME, messages=[{"role": "user", "content": q}], max_tokens=20,
+                                   temperature=0, extra_body={**NO_THINK, "ignore_eos": True})
+    after = _metrics(server)
+    d = lambda k: after.get(k, 0) - before.get(k, 0)  # noqa: E731
+    assert d("prompt_tokens_total") == len(_chat_ids(tok, q))
+    assert d("generation_tokens_total") == 20
+    assert d('request_success_total{finished_reason="length"}') == 1
+    assert d("time_to_first_token_seconds_count") == 1
+    assert d("inter_token_latency_seconds_count") == 19  # one per later token
+    assert d("e2e_request_latency_seconds_count") == 1
+    # The parts add up: first token + gaps <= whole request.
+    assert d("time_to_first_token_seconds_sum") + d("inter_token_latency_seconds_sum") \
+        <= d("e2e_request_latency_seconds_sum") + 1e-6
+    for h in ("time_to_first_token_seconds", "inter_token_latency_seconds", "e2e_request_latency_seconds"):
+        buckets = [v for k, v in after.items() if k.startswith(f"{h}_bucket")]
+        assert buckets == sorted(buckets) and buckets[-1] == after[f"{h}_count"]  # cumulative, +Inf = count
