@@ -1,0 +1,41 @@
+{
+  "label": "fp8_4b",
+  "model": "Qwen3-4B-Instruct-2507-FP8",
+  "prompt_tokens": 19,
+  "new_tokens": 128,
+  "reps": 5,
+  "ttft_ms": 14.164690997858997,
+  "ttft_all_ms": [
+    14.447272005781997,
+    14.164690997858997,
+    14.140944003884215,
+    14.205060004314873,
+    14.127883994660806
+  ],
+  "total_all_ms": [
+    1758.7440650022472,
+    1745.106543006841,
+    1740.8654469982139,
+    1739.5415889986907,
+    1739.9915819987655
+  ],
+  "tpot_ms": 13.596068944884685,
+  "decode_tok_s": 73.55067145170919,
+  "ceiling_tok_s": 83.67102083937384,
+  "pct_of_ceiling": 0.8790459434325173,
+  "peak_vram_bytes": 5345750016,
+  "kv_cache_bytes": 603979776,
+  "answer_first_40": "The sky appears blue because molecules in the Earth's atmosphere scatter shorter wavelengths of sunlight, like blue and violet, more than longer wavelengths such as red and yellow. This scattering, known as Rayleigh scattering",
+  "env": {
+    "date": "2026-12-30T19:41:31",
+    "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "torch": "2.15.0+cu132",
+    "cuda_runtime": "13.2",
+    "power_profile": "balanced",
+    "driver": "595.112.07",
+    "gpu_power_limit_w": "95.00",
+    "gpu_temp_c": "68",
+    "sm_clock_mhz": "2737",
+    "mem_clock_mhz": "12001"
+  }
+}

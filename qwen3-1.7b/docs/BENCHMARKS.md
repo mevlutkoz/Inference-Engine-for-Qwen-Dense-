@@ -672,3 +672,76 @@ Findings:
   - `fp8_blockscale_gemm`: SM90 only.
   - `torch._scaled_mm` block-wise: "Invalid scaling configuration".
 - **Projection for criterion 2 (an estimate, not a measurement).** 4B FP8 decode: 10.77 ms GEMMs + about 2.1 ms bf16 LM head (0.778 GB at about 370 GB/s) + attention and norms gives roughly 13.3 ms per token. That is about 75 tok/s, 89% of the 83.9 tok/s ceiling, against a target of at least 67.1. To be measured in sub-step 3.
+
+## 2026-12-30: phase 6, final measurements (FP8, NVFP4, FP8 KV cache)
+
+Setup:
+- AC power, `balanced` profile, quiet machine (no download running).
+- SM clock about 2,720 MHz. While a download ran, the clock fell to about 1,450 MHz and FP8 GEMMs got about 14% slower; those runs were discarded.
+- Ceiling = file weight bytes read per token / 370.2 GB/s.
+
+### Batch size 1 (`benchmarks/engine_bench.py`)
+
+19-token prompt, 128 new tokens, 5 runs, median.
+
+| Model | Format | Weights read per token | Ceiling | Decode | % of ceiling | TTFT | Peak VRAM |
+|---|---|---|---|---|---|---|---|
+| Qwen3-1.7B | bf16 | 3.44 GB | 107.3 tok/s | 100.5 tok/s | 93.7% | - | 3.81 GiB |
+| Qwen3-1.7B | FP8 (Qwen, block-wise) | 2.04 GB | 181.3 | **155.1** | 85.5% | - | 2.58 GiB |
+| Qwen3-1.7B | NVFP4 (ours, act search) | 1.42 GB | 259.7 | **197.9** | 76.2% | 15.3 ms | 2.01 GiB |
+| Qwen3-4B-2507 | FP8 (Qwen) | 4.42 GB | 83.7 | **73.6** | **87.9%** | 14.2 ms | 4.98 GiB |
+| Qwen3-4B-2507 | NVFP4 (ours) | 2.83 GB | 130.6 | **101.4** (repeat run: 100.5) | 77.6% | 19.9 ms | 3.45 GiB |
+
+Criterion 2 is met: 4B FP8 runs at 73.6 tok/s, above the 67.1 tok/s target (80% of the ceiling).
+
+NVFP4 had no speed target. Its GEMMs ran at about 80% of the floor in sub-step 1, and that gap carries over to the whole decode step.
+
+### Concurrent requests (`benchmarks/serving_bench.py`)
+
+Total generated tok/s, per concurrency level.
+
+| 4B model | KV cache | KV room | C=1 | C=4 | C=16 | C=64 | TTFT p50 at C=64 |
+|---|---|---|---|---|---|---|---|
+| FP8 | bf16 | 6,944 tokens | 71.1 | 262.4 | 725.3 | 784.7 | 6,415 ms |
+| FP8 | **fp8** | 16,592 | 70.7 | 266.8 | 814.8 | **1,299.2** | 1,182 ms |
+| NVFP4 | bf16 | 18,000 | 100.1 | 379.2 | 1,129.1 | 1,881.6 | 525 ms |
+| NVFP4 | **fp8** | 36,992 | 99.7 | 381.7 | 1,203.1 | **2,679.9** | 114 ms |
+
+At C=64 the FP8 model with a bf16 KV cache runs out of KV room: requests wait and are preempted. The FP8 KV cache, or the smaller NVFP4 weights, leave room for all 64 requests.
+
+### Quality (`benchmarks/quality_eval.py`)
+
+**WikiText-2.** 8 × 512 tokens of the test split, teacher forced (every format sees the same tokens). KL and top-1 are measured against bf16. The 4B bf16 reference runs in HF transformers on the CPU.
+
+| Model | Format | PPL | vs bf16 | KL | top-1 |
+|---|---|---|---|---|---|
+| 1.7B | bf16 | 21.81 | - | - | - |
+| 1.7B | FP8 | 22.07 | +1.2% | 0.017 | 94.2% |
+| 1.7B | NVFP4 RTN | 26.17 | +20.0% | 0.263 | 78.2% |
+| 1.7B | NVFP4 act search | 23.99 | +10.0% | 0.192 | 79.9% |
+| 4B | bf16 | 14.13 | - | - | - |
+| 4B | FP8 | 14.20 | +0.5% | 0.008 | 95.8% |
+| 4B | NVFP4 RTN | 15.33 | +8.5% | 0.112 | 85.4% |
+| 4B | NVFP4 act search | 15.08 | +6.7% | 0.095 | 86.5% |
+
+**GSM8K.** First 200 test problems, greedy decoding through the engine, non-thinking, up to 1024 new tokens. With 200 problems the standard error is about ±2.5 to 3 points.
+
+| Model | bf16 | FP8 | FP8 + FP8 KV | NVFP4 RTN | NVFP4 act | NVFP4 act + FP8 KV |
+|---|---|---|---|---|---|---|
+| 1.7B | 79.5% | 80.0% | - | 69.0% | 71.5% | - |
+| 1.7B, bf16 weights + FP8 KV | 77.0% | | | | | |
+| 4B | (does not fit the GPU) | 94.0% | 94.5% | 91.5% | 92.0% | 91.5% |
+
+What the results show:
+- **FP8 is nearly free.** Perplexity rises by 0.5-1.2%, and GSM8K stays within noise.
+- **NVFP4 costs real quality**, more on the smaller model: 4B +6.7% PPL and -2 points on GSM8K; 1.7B +10% PPL and -8 points.
+- **The activation-weighted scale search** recovers about a third of the 4B perplexity loss and half of the 1.7B loss. It has no run-time cost.
+- **The FP8 KV cache's quality effect stays within GSM8K noise** (4B FP8 94.0% → 94.5%; 1.7B 79.5% → 77.0%).
+
+The nsys kernel breakdown of 4B FP8 decode was recorded at the low clock, during a download:
+- GPU busy time per step: 15.34 ms.
+- FP8 GEMMs: 12.04 ms, 144 calls.
+- bf16 LM head: 2.36 ms.
+- Attention: 0.38 ms.
+
+The shares are informative, but the absolute times are about 14% too high.

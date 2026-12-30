@@ -32,6 +32,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "profiles"
+# Phase 6: PROFILE_MODEL=Qwen3-4B-Instruct-2507-FP8 profiles another model folder (graph mode
+# only makes sense for the kernel table); its recordings get the model name as a suffix.
+MODEL = os.environ.get("PROFILE_MODEL", "Qwen3-1.7B")
+SUFFIX = "" if MODEL == "Qwen3-1.7B" else f"_{MODEL}"
 PROMPT = "Explain what a KV cache is in two sentences."
 WARM, STEPS = 30, 100
 
@@ -52,8 +56,8 @@ def run_mode(mode: str, timing: bool = False) -> None:
     from qengine.model.qwen3 import build_model
     from qengine.tokenizer import Qwen3Tokenizer
 
-    tok = Qwen3Tokenizer(ROOT / "models/Qwen3-1.7B")
-    model, _ = build_model(ROOT / "models/Qwen3-1.7B", "cuda", torch.bfloat16,
+    tok = Qwen3Tokenizer(ROOT / "models" / MODEL)
+    model, _ = build_model(ROOT / "models" / MODEL, "cuda", torch.bfloat16,
                            engine=EngineConfig(cuda_graph=(mode == "graph")))
     cache = KVCache(model.cfg, 4096, "cuda", torch.bfloat16)
     model.model.rotary_emb.precompute(4096, torch.bfloat16)
@@ -98,7 +102,7 @@ def record() -> None:
     OUT.mkdir(exist_ok=True)
     for mode in ("eager", "graph"):
         cmd = ["nsys", "profile", "-t", "cuda,nvtx", "--cuda-graph-trace=node", "--force-overwrite", "true",
-               "-o", str(OUT / f"decode_{mode}"), sys.executable, __file__, "run", mode]
+               "-o", str(OUT / f"decode_{mode}{SUFFIX}"), sys.executable, __file__, "run", mode]
         print(" ".join(cmd), flush=True)
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
 
@@ -106,8 +110,8 @@ def record() -> None:
 def analyse() -> None:
     rows = {}
     for mode in ("eager", "graph"):
-        rep = OUT / f"decode_{mode}.nsys-rep"
-        db = OUT / f"decode_{mode}.sqlite"
+        rep = OUT / f"decode_{mode}{SUFFIX}.nsys-rep"
+        db = OUT / f"decode_{mode}{SUFFIX}.sqlite"
         subprocess.run(["nsys", "export", "--type", "sqlite", "--force-overwrite", "true", "-o", str(db), str(rep)],
                        check=True, stdout=subprocess.DEVNULL)
         con = sqlite3.connect(db)
@@ -151,7 +155,8 @@ GEMV_AFTER = {"qk_norm_rope": None, "attention": "o_proj", "merge": "o_proj", "s
 
 
 def _op_name(short: str) -> str:
-    table = [("gemvx", "gemv"), ("_add_rmsnorm", "add_rmsnorm"), ("_qk_norm_rope", "qk_norm_rope"),
+    table = [("gemvx", "gemv"), ("cutlass::device_kernel", "fp8_gemm"), ("_fp8_act_quant", "fp8_act_quant"),
+             ("_add_rmsnorm", "add_rmsnorm"), ("_qk_norm_rope", "qk_norm_rope"),
              ("_silu_mul", "silu_mul"), ("BatchDecode", "attention"), ("MergeStates", "merge"),
              ("indexSelect", "rope cos/sin gather"), ("ArgMax", "argmax"),
              ("elementwise", "pos += 1")]
@@ -165,14 +170,19 @@ def kernels() -> None:
     """Per-kernel table of one graph decode step: time per op, bytes it must read, GB/s, % of
     the measured roofline. Median over the recorded steps of the per-step sum for each op."""
     import json
-    cfg = json.loads((ROOT / "models/Qwen3-1.7B/config.json").read_text())
+    cfg = json.loads((ROOT / "models" / MODEL / "config.json").read_text())
     roofline = json.loads((ROOT / "benchmarks/results/bandwidth_balanced.json").read_text())["roofline_read_gbs"]
     h, inter, vocab = cfg["hidden_size"], cfg["intermediate_size"], cfg["vocab_size"]
     hq, hkv, d, n_layers = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"], cfg["num_hidden_layers"]
-    weight_bytes = {"qkv_proj": (hq + 2 * hkv) * d * h * 2, "o_proj": h * hq * d * 2,
-                    "gate_up_proj": 2 * inter * h * 2, "down_proj": h * inter * 2, "lm_head": vocab * h * 2}
+    fp8 = "quantization_config" in cfg
+    shapes = {"qkv_proj": ((hq + 2 * hkv) * d, h), "o_proj": (h, hq * d), "gate_up_proj": (2 * inter, h),
+              "down_proj": (h, inter)}
+    # bf16: 2 bytes per weight. FP8 (phase 6): 1 byte per weight + one fp32 scale per 128x128 block.
+    weight_bytes = {k: n * kk + (n // 128) * (kk // 128) * 4 if fp8 else n * kk * 2 for k, (n, kk) in shapes.items()}
+    weight_bytes["lm_head"] = vocab * h * 2  # bf16 in every checkpoint we run
+    fp8_roles = ["qkv_proj", "o_proj", "gate_up_proj", "down_proj"]  # fixed order inside a layer
 
-    db = OUT / "decode_graph.sqlite"
+    db = OUT / f"decode_graph{SUFFIX}.sqlite"
     con = sqlite3.connect(db)
     names = dict(con.execute("SELECT id, value FROM StringIds"))
     steps = sorted((s, e) for s, e, t, tid in con.execute(
@@ -181,10 +191,13 @@ def kernels() -> None:
     for s, e in steps:
         rows = con.execute("SELECT start, end, demangledName FROM CUPTI_ACTIVITY_KIND_KERNEL "
                            "WHERE start >= ? AND start < ? ORDER BY start", (s, e)).fetchall()
-        times, n, prev, norms = {}, {}, None, 0
+        times, n, prev, norms, n_fp8 = {}, {}, None, 0, 0
         gemvs = [i for i, r in enumerate(rows) if "gemvx" in names[r[2]]]
         for i, (a, b, sid) in enumerate(rows):
             op = _op_name(names[sid])
+            if op == "fp8_gemm":
+                op = fp8_roles[n_fp8 % 4]
+                n_fp8 += 1
             if op == "add_rmsnorm":
                 norms += 1
             if op == "gemv":

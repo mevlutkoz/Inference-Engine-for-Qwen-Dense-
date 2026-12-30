@@ -1,0 +1,41 @@
+{
+  "label": "nvfp4_4b",
+  "model": "Qwen3-4B-Instruct-2507-NVFP4",
+  "prompt_tokens": 19,
+  "new_tokens": 128,
+  "reps": 5,
+  "ttft_ms": 19.93742599734105,
+  "ttft_all_ms": [
+    20.76973499788437,
+    20.297183000366203,
+    19.93742599734105,
+    19.699962002050597,
+    19.86737400147831
+  ],
+  "total_all_ms": [
+    1276.2220290023834,
+    1271.0904449995724,
+    1273.7761559983483,
+    1272.2647010014043,
+    1249.9763879968668
+  ],
+  "tpot_ms": 9.860844685071365,
+  "decode_tok_s": 101.41119061675626,
+  "ceiling_tok_s": 130.60987682995244,
+  "pct_of_ceiling": 0.7764435054845705,
+  "peak_vram_bytes": 3705922560,
+  "kv_cache_bytes": 603979776,
+  "answer_first_40": "The sky appears blue because molecules in Earth's atmosphere scatter sunlight, a process called Rayleigh scattering. This scattering affects shorter wavelengths of light (like blue) more than longer ones (like red), so",
+  "env": {
+    "date": "2026-12-30T19:41:10",
+    "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "torch": "2.15.0+cu132",
+    "cuda_runtime": "13.2",
+    "power_profile": "balanced",
+    "driver": "595.112.07",
+    "gpu_power_limit_w": "95.00",
+    "gpu_temp_c": "67",
+    "sm_clock_mhz": "2542",
+    "mem_clock_mhz": "12001"
+  }
+}

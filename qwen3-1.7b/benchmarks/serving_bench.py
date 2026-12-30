@@ -1,6 +1,6 @@
 """Serving benchmark at a fixed concurrency (phase 3, sub-step 7).
 
-    uv run python benchmarks/serving_bench.py [--batch-invariant] [--label NAME] [--logprobs N] [--text] [--sampling qwen3]
+    uv run python benchmarks/serving_bench.py [--model Qwen3-4B-Instruct-2507-FP8] [--batch-invariant] [--label NAME] [--logprobs N] [--text] [--sampling qwen3]
 
 A closed loop: C requests are in flight at all times; when one finishes, the next waiting one
 is added (like C users who each send a new request as soon as the previous answer is done).
@@ -114,17 +114,24 @@ def main():
                     help="phase 5: with --text, no stop string (the HTTP benchmark's default workload)")
     ap.add_argument("--max-batched-tokens", type=int, default=2048, help="token budget per step")
     ap.add_argument("--concurrency", default=",".join(map(str, CONCURRENCY)))
+    ap.add_argument("--model", default="Qwen3-1.7B", help="folder under models/ (phase 6: FP8 checkpoints)")
+    ap.add_argument("--kv-cache-dtype", choices=["auto", "fp8"], default="auto", help="phase 6: fp8 = E4M3 KV cache")
     args = ap.parse_args()
     label = args.label or ("batch_invariant" if args.batch_invariant else "default")
     if args.max_batched_tokens != 2048 and not args.label:
         label += f"_budget{args.max_batched_tokens}"
-    model_dir = ROOT / "models/Qwen3-1.7B"
+    if args.kv_cache_dtype != "auto" and not args.label:
+        label += f"_kv{args.kv_cache_dtype}"
+    if args.model != "Qwen3-1.7B" and not args.label:
+        label = f"{args.model}_{label}"
+    model_dir = ROOT / "models" / args.model
     tok = Qwen3Tokenizer(model_dir)
     model, _ = build_model(model_dir, "cuda", torch.bfloat16,
                            engine=EngineConfig(batch_invariant=args.batch_invariant))
     # profiled pool, max 64 seqs, decode graphs
     eng = LLMEngine(model, tok.eos_token_ids, max_batched_tokens=args.max_batched_tokens,
-                    tokenizer=tok if args.text else None)
+                    tokenizer=tok if args.text else None,
+                    kv_cache_dtype=torch.float8_e4m3fn if args.kv_cache_dtype == "fp8" else None)
     bw = json.loads((ROOT / "benchmarks/results/bandwidth_balanced.json").read_text())["roofline_read_gbs"] * 1e9
     b = bytes_per_decode_token(model_dir)
     print(f"KV pool {eng.cache.pool.num_blocks} blocks ({eng.cache.pool.num_blocks * 16} positions)", flush=True)
@@ -180,8 +187,8 @@ def main():
               f"TPOT p50 {row['tpot_p50_ms']:5.2f} ms  "
               f"peak {row['peak_gib']:.2f} GiB", flush=True)
     out = ROOT / f"benchmarks/results/serving_{label}.json"
-    out.write_text(json.dumps({"kv_blocks": eng.cache.pool.num_blocks, "max_batched_tokens": args.max_batched_tokens,
-                               "batch_invariant": args.batch_invariant, "rows": rows}, indent=1))
+    out.write_text(json.dumps({"model": args.model, "kv_blocks": eng.cache.pool.num_blocks, "max_batched_tokens": args.max_batched_tokens,
+                               "kv_cache_dtype": args.kv_cache_dtype, "batch_invariant": args.batch_invariant, "rows": rows}, indent=1))
     print(f"wrote {out}")
 
 

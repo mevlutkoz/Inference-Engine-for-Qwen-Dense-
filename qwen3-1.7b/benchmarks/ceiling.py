@@ -17,7 +17,7 @@ from pathlib import Path
 from safetensors import safe_open
 
 ENGINE_DIR = Path(__file__).resolve().parents[1]
-BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1}
+BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "U8": 1}  # U8: NVFP4 packs two 4-bit codes per byte
 
 
 def tensor_bytes(model_dir: Path) -> dict[str, int]:
