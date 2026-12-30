@@ -14,6 +14,8 @@ cuda-toolkit==13.2.2
 einops==0.8.2
 fastapi==0.168.4
 filelock==4.4.2
+flashinfer-jit-cache==0.7.7+cu130
+flashinfer-jit-cache-sm120f==0.7.7+cu130
 flashinfer-python==0.7.7
 fsspec==2026.9.0
 h11==0.16.0
@@ -67,6 +69,7 @@ opentelemetry-api==1.46.2
 packaging==26.4
 pluggy==1.7.0
 portalocker==4.4.2
+pyarrow==27.0.0
 pydantic==2.14.4
 pydantic-core==2.50.5
 pygments==2.21.0

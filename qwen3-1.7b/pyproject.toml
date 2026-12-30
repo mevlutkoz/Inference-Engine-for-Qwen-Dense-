@@ -39,12 +39,23 @@ dependencies = [
     # sockets carry msgpack messages encoded and decoded by typed msgspec structs.
     "pyzmq==27.3.0",
     "msgspec==0.23.0",
+    # Prebuilt FlashInfer kernels for sm_120 (phase 6, approved 2026-12-30). The FP8/FP4 GEMM
+    # module (gemm_sm120) bundles 26 CUTLASS sources and one cicc alone exceeds 6 GB of RAM;
+    # a local JIT build OOM'd the machine. Only the sm120f provider, not the meta package
+    # (which pulls every architecture). Built with CUDA 13.0; same major as our 13.2 runtime.
+    "flashinfer-jit-cache-sm120f==0.7.7+cu130",
+    # The 4 KB provider-discovery shim FlashInfer imports (flashinfer_jit_cache.__version__,
+    # get_jit_cache_providers). It requires every architecture's provider; the overrides in
+    # [tool.uv] drop all but sm120f.
+    "flashinfer-jit-cache==0.7.7+cu130",
 ]
 
 [dependency-groups]
 dev = [
     # The official client: end-to-end tests of the server (phase 5) and the benchmark client.
     "openai==3.76.1",
+    # Reads the WikiText-2 / GSM8K parquet files for the phase 6 quality evaluation (approved 2026-12-30).
+    "pyarrow==27.0.0",
     "pytest==9.2.0",
 ]
 
@@ -52,3 +63,31 @@ dev = [
 testpaths = ["tests"]
 # Lets tests `import qengine` from the project root without installing the package.
 pythonpath = ["."]
+
+# FlashInfer's wheel index for the prebuilt kernel cache. explicit = true: only packages
+# mapped below come from it, everything else still resolves from PyPI.
+[[tool.uv.index]]
+name = "flashinfer-cu130"
+url = "https://flashinfer.ai/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+flashinfer-jit-cache-sm120f = { index = "flashinfer-cu130" }
+flashinfer-jit-cache = { index = "flashinfer-cu130" }
+
+[tool.uv]
+# This engine only runs on this x86_64 Linux laptop. Resolving for that platform alone also
+# keeps the lock small and honest about where it was tested.
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+# A marker that never matches removes a requirement: the shim's providers for other GPUs
+# (about 1.2 GB of kernels this sm_120 laptop can never load) are not installed.
+override-dependencies = [
+    "flashinfer-jit-cache-sm80 ; sys_platform == 'never'",
+    "flashinfer-jit-cache-sm89 ; sys_platform == 'never'",
+    "flashinfer-jit-cache-sm90a ; sys_platform == 'never'",
+    "flashinfer-jit-cache-sm100a ; sys_platform == 'never'",
+    "flashinfer-jit-cache-sm103a ; sys_platform == 'never'",
+    # Only the aarch64 shim lists these, but uv takes one wheel's metadata for the whole version.
+    "flashinfer-jit-cache-sm110a ; sys_platform == 'never'",
+    "flashinfer-jit-cache-sm121a ; sys_platform == 'never'",
+]

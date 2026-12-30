@@ -636,3 +636,39 @@ in-process runs 5.91-5.97 GiB (phase 4: 5.91-5.99); API process 0 MiB.
 
 Results: `benchmarks/results/serve_phase5_http_a{1,2}.json`, `serving_phase5_inproc_b{1,2}.json`,
 `serve_phase5_poisson_r{4,10}.json`, `serve_phase5_http_stop_c1.json`, `ipc_phase5.json`.
+
+## Phase 6: quantization (started 2026-12-30)
+
+### Sub-step 1: GEMM speed per weight format (`benchmarks/quant_gemm_bench.py`)
+
+Setup:
+- RTX 5070 Laptop on AC power, `balanced` profile.
+- FlashInfer 0.7.7 with prebuilt sm_120 kernels (`flashinfer-jit-cache-sm120f`).
+- Shapes: the fused linear layers from each model's `config.json`.
+- Weight copies rotate through at least 256 MiB, so every read comes from DRAM.
+- Timing: each call is captured into a CUDA graph and replayed (GPU time only, as in our decode step); median of 7 replays of at least 20 calls.
+- Every kernel's output was checked against fp32 math on its own quantized operands before timing.
+- Activation quantization is not included (it is timed separately below).
+- Floor = weight bytes / 370.2 GB/s.
+
+**One decode token's linear-layer GEMMs at M = 1**, summed over all layers. The LM head is not included; it stays bf16.
+
+| Model | bf16 (cuBLAS) | FP8 block-wise (FlashInfer groupwise) | FP8 per-tensor (cuBLASLt) | NVFP4 (FlashInfer CUTLASS) |
+|---|---|---|---|---|
+| Qwen3-1.7B | 8.02 ms (94.9% of floor) | **4.20 ms (90.6%)** | 4.88 ms (78.0%) | **2.73 ms (78.6%)** |
+| Qwen3-4B-2507 | 21.06 ms (93.2%) | **10.77 ms (91.2%)** | 12.09 ms (81.2%) | **6.89 ms (80.2%)** |
+
+**Same GEMMs at M = 512** (a prefill chunk): 1.7B 36.0 / 17.8 / 14.4 / 5.7 ms; 4B 98.8 / 49.4 / 34.7 / 15.0 ms (same column order).
+
+Findings:
+- **The FP8 block-wise kernel wins at decode on both models.** It reaches 91% of the floor; it is the official Qwen format; NVIDIA's per-tensor cuBLASLt kernel is slower at M = 1. At M = 512, per-tensor is faster (no per-block scale work), but it is a different, lower-quality format. We keep block-wise everywhere.
+- **Eager vs graph timing.** FlashInfer's NVFP4 wrapper costs about 38 µs of CPU per call:
+  - Eager timing makes every NVFP4 GEMM look like 38-44 µs, whatever its size.
+  - In a CUDA graph the real GPU time shows: 10.9-92 µs depending on shape.
+  - `nvfp4_quantize` costs 14.4 µs eager vs 1.1-1.6 µs in a graph.
+  - Decode runs as a graph, so this does not matter there. It does matter for eager prefill: 4 GEMMs × 36 layers × 38 µs ≈ 5.5 ms of CPU per forward (sub-step 5).
+- **Not available on sm_120:**
+  - `mm_bf16_fp8` (W8A16): no backend.
+  - `fp8_blockscale_gemm`: SM90 only.
+  - `torch._scaled_mm` block-wise: "Invalid scaling configuration".
+- **Projection for criterion 2 (an estimate, not a measurement).** 4B FP8 decode: 10.77 ms GEMMs + about 2.1 ms bf16 LM head (0.778 GB at about 370 GB/s) + attention and norms gives roughly 13.3 ms per token. That is about 75 tok/s, 89% of the 83.9 tok/s ceiling, against a target of at least 67.1. To be measured in sub-step 3.
