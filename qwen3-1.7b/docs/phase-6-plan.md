@@ -173,6 +173,20 @@ NVFP4 has no speed target here: we do not know yet how fast the CUTLASS FP4 kern
 
 ## 8. Change log
 
+- 2026-12-30, sub-step 4 (FP8 KV cache), decisions by measurement (delegated: "SOTA ise yap"):
+  - **Scale 1.0 + saturating cast** (vLLM's uncalibrated default; vLLM's cache writes also saturate). Measured on 2,000 tokens of real text, per layer:
+    - largest |K|/|V| = 394 (1.7B, layer 0, K), below E4M3's 448;
+    - relative E4M3 error 2.6-2.9% in every layer, already the format's normal-range floor.
+    So a calibrated per-layer scale would add margin, not accuracy. It is the fallback if sub-step 6 shows a visible loss.
+  - **Scope.** The paged cache only (engine, server, quality runs). The phase-2 contiguous `KVCache` (single-user bench path) stays bf16.
+  - The batch-invariant attention kernel reads the model dtype, so FP8 KV is refused in that mode.
+  - Measured: Qwen3-4B FP8 server KV pool 7,536 → **17,760 tokens** (criterion 1 met).
+- 2026-12-30, sub-step 3, open question 1 answered: per-layer GEMM choice. FP8 block-scaled tensor-core GEMM at every M. The bench (sub-step 1) and the engine nsys run agree (GEMMs ~81-91% of the floor depending on the GPU clock).
+- 2026-12-30, sub-step 3, found and fixed:
+  - **CUDA-graph capture leak.** FlashInfer keeps a 40 MiB workspace per CUDA stream; capturing on fresh streams left 360 MiB per round. Now one capture stream.
+  - **Reasoning parser.** Qwen3-2507 Instruct does not think, so `--reasoning-parser auto` reads the chat template.
+  - **Metrics.** Histogram sums are rendered at full precision.
+
 - 2026-12-30, sub-step 2: **correctness criterion changed, approved by the user** ("SOTA ise
   yap").
   - The first criterion was fixed before measuring: KL(ref || ours) <= KL(ref || bf16) / 4. It failed on 2 of 3 prompts.

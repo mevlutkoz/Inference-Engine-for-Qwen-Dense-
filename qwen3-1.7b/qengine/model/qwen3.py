@@ -25,6 +25,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from qengine.cache.kv_cache import KVCache
+from qengine.cache.paged_kv_cache import to_kv_dtype
 from qengine.config import EngineConfig, Qwen3Config
 from qengine.model.layers.attention import flashinfer_attention
 from qengine.model.layers import LMHead, RMSNorm, RotaryEmbedding, SwiGLUMLP, VocabEmbedding, apply_rope
@@ -188,8 +189,9 @@ class Qwen3Attention(nn.Module):
                 q, k, v = self.qkv_proj_norm_rope(x, cos, sin, k_rows, v_rows, batch.slot_mapping)
             else:
                 q, k, v = self.qkv_proj_norm_rope(x, cos, sin)
-                k_rows.index_copy_(0, batch.slot_mapping, k)
-                v_rows.index_copy_(0, batch.slot_mapping, v)
+                # to_kv_dtype: unchanged for a bf16 cache, saturated E4M3 for FP8 (phase 6)
+                k_rows.index_copy_(0, batch.slot_mapping, to_kv_dtype(k, k_rows.dtype))
+                v_rows.index_copy_(0, batch.slot_mapping, to_kv_dtype(v, v_rows.dtype))
             out = batch.attend(self.layer_idx, q)
             return self.o_proj(out.view(T, self.num_heads * self.head_dim))
         fused_write = self.triton_qk and cache_positions is not None

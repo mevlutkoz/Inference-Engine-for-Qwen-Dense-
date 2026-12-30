@@ -124,9 +124,20 @@ def _build_engine(args: EngineArgs):
     eng = LLMEngine(model, tok.eos_token_ids, num_blocks=args.num_blocks,
                     max_batched_tokens=args.max_batched_tokens, max_num_seqs=args.max_num_seqs,
                     max_model_len=args.max_model_len, gpu_memory_utilization=args.gpu_memory_utilization,
-                    enable_prefix_caching=args.enable_prefix_caching, tokenizer=tok, detokenize=False)
+                    enable_prefix_caching=args.enable_prefix_caching, tokenizer=tok, detokenize=False,
+                    kv_cache_dtype=kv_cache_dtype(args.kv_cache_dtype))
     eng.fit_max_model_len(explicit=args.max_model_len is not None)
     return eng, tok
+
+
+def kv_cache_dtype(name: str):
+    """vLLM's --kv-cache-dtype names: "auto" (None: the model dtype) or "fp8" / "fp8_e4m3"."""
+    import torch  # lazily, like _build_engine: the API process imports this module without torch
+
+    table = {"auto": None, "fp8": torch.float8_e4m3fn, "fp8_e4m3": torch.float8_e4m3fn}
+    if name not in table:
+        raise ValueError(f"unsupported kv_cache_dtype {name!r}; choose one of {sorted(table)}")
+    return table[name]
 
 
 def run_engine_core(args: EngineArgs, input_addr: str, output_addr: str, parent_pid: int) -> None:

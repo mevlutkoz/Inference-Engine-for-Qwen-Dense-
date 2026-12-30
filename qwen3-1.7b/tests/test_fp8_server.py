@@ -34,13 +34,13 @@ pytestmark = [
 ]
 
 
-@pytest.fixture(scope="module")
-def server():
+@pytest.fixture(scope="module", params=["auto", "fp8"], ids=["bf16-kv", "fp8-kv"])
+def server(request):
     port = _free_port()
     log = open(os.path.join(os.environ.get("TMPDIR", "/tmp"), f"qengine-test-fp8-server-{port}.log"), "w")
     # Default memory settings on purpose: the KV pool is sized by profiling, as a user gets it.
     proc = subprocess.Popen([sys.executable, "scripts/serve.py", "--model", MODEL, "--port", str(port),
-                             "--max-num-seqs", "16", "--log-level", "warning"],
+                             "--max-num-seqs", "16", "--kv-cache-dtype", request.param, "--log-level", "warning"],
                             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     base = f"http://127.0.0.1:{port}"
     deadline = time.monotonic() + 600
@@ -53,7 +53,7 @@ def server():
         if proc.poll() is not None or time.monotonic() > deadline:
             raise RuntimeError(f"server did not start, see {log.name}")
         time.sleep(0.5)
-    yield base
+    yield base, request.param
     os.killpg(proc.pid, signal.SIGINT)
     try:
         proc.wait(30)
@@ -66,15 +66,17 @@ def server():
 
 @pytest.fixture(scope="module")
 def client(server):
-    return openai.OpenAI(base_url=f"{server}/v1", api_key="unused", max_retries=0, timeout=300)
+    return openai.OpenAI(base_url=f"{server[0]}/v1", api_key="unused", max_retries=0, timeout=300)
 
 
 def test_4b_fp8_server_reports_its_kv_capacity(server, client):
+    base, kv = server
     assert [m.id for m in client.models.list().data] == [NAME]
-    m = _metrics(server)
-    blocks = int(m["kv_blocks_total"])
-    print(f"\nKV pool: {blocks} blocks = {blocks * 16} tokens")
-    assert blocks * 16 >= 4096   # a long chat fits; the 8k target is checked after sub-step 4
+    blocks = int(_metrics(base)["kv_blocks_total"])
+    print(f"\n{kv} KV cache: {blocks} blocks = {blocks * 16} tokens")
+    # Success criterion 1 of phase 6: >= 8k tokens of KV with default memory settings (FP8 KV);
+    # the bf16 cache only has to hold a long chat.
+    assert blocks * 16 >= (8192 if kv == "fp8" else 4096)
 
 
 def test_4b_fp8_chat_answers_correctly(client):

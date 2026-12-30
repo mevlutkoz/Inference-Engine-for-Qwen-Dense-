@@ -44,6 +44,8 @@ def main(argv=None):
     ap.add_argument("--no-prefix-caching", action="store_true")
     ap.add_argument("--no-cuda-graph", action="store_true")
     ap.add_argument("--batch-invariant", action="store_true", help="bit-identical results in any batch (slower)")
+    ap.add_argument("--kv-cache-dtype", choices=["auto", "fp8", "fp8_e4m3"], default="auto",
+                    help="auto: K/V in the model dtype; fp8: E4M3, half the bytes per token (phase 6)")
     ap.add_argument("--generation-config", choices=["auto", "none"], default="auto",
                     help="auto: sampling defaults from the model's generation_config.json")
     ap.add_argument("--reasoning-parser", choices=["auto", "qwen3", "none"], default="auto",
@@ -57,7 +59,7 @@ def main(argv=None):
                       max_num_seqs=a.max_num_seqs, max_model_len=a.max_model_len,
                       gpu_memory_utilization=a.gpu_memory_utilization,
                       enable_prefix_caching=not a.no_prefix_caching, cuda_graph=not a.no_cuda_graph,
-                      batch_invariant=a.batch_invariant)
+                      batch_invariant=a.batch_invariant, kv_cache_dtype=a.kv_cache_dtype)
     name = a.served_model_name or os.path.basename(os.path.normpath(a.model))
     defaults = load_generation_defaults(a.model) if a.generation_config == "auto" else {}
     parser = a.reasoning_parser

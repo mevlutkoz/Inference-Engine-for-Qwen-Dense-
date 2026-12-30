@@ -44,6 +44,7 @@ class EngineArgs:
     enable_prefix_caching: bool = True
     cuda_graph: bool = True
     batch_invariant: bool = False
+    kv_cache_dtype: str = "auto"  # phase 6: "auto" = the model dtype, "fp8" = E4M3 (vLLM's names)
     seed: int = 0  # the shared generator for unseeded sampled requests
 
 

@@ -27,8 +27,14 @@ class LLMEngine:
     def __init__(self, model, eos_token_ids=frozenset(), num_blocks: int | None = None,
                  max_batched_tokens: int = 2048, max_num_seqs: int = 64, max_model_len: int | None = None,
                  gpu_memory_utilization: float = 0.90, enable_prefix_caching: bool = True, tokenizer=None,
-                 detokenize: bool = True):
+                 detokenize: bool = True, kv_cache_dtype: torch.dtype | None = None):
+        """kv_cache_dtype (phase 6): torch.float8_e4m3fn stores K/V in E4M3 (half the bytes,
+        about twice the tokens); None = the model dtype."""
         dtype = model.model.embed_tokens.weight.dtype
+        kv_dtype = kv_cache_dtype or dtype
+        if kv_dtype != dtype and model.engine is not None and model.engine.batch_invariant:
+            raise ValueError("an FP8 KV cache is not supported with batch_invariant=True "
+                             "(its Triton attention kernel reads the model dtype)")
         dev = next(model.parameters()).device
         use_graphs = model.engine is not None and model.engine.cuda_graph
         self.memory: dict = {}
@@ -36,15 +42,16 @@ class LLMEngine:
             # Sized by measurement (vLLM's profile run), with the real runner so that its
             # FlashInfer workspaces and buffers are counted: whatever weights, runner, worst-case
             # activations and CUDA graphs leave of total x utilization goes to the KV pool.
-            reserve = self._measure_graph_memory(model, max_batched_tokens, max_num_seqs) if use_graphs else 0
-            scratch = PagedKVCache(model.cfg, max_batched_tokens // 16 + 2, dev, dtype)
+            reserve = (self._measure_graph_memory(model, max_batched_tokens, max_num_seqs, kv_dtype)
+                       if use_graphs else 0)
+            scratch = PagedKVCache(model.cfg, max_batched_tokens // 16 + 2, dev, dtype, kv_dtype=kv_dtype)
             self.runner = ModelRunner(model, scratch, max_batched_tokens, max_model_len)
-            self.memory = self._profile(model, max_batched_tokens, reserve, gpu_memory_utilization)
+            self.memory = self._profile(model, max_batched_tokens, reserve, gpu_memory_utilization, kv_dtype)
             num_blocks = self.memory["num_blocks"]
             del scratch
         else:
             self.runner = None
-        self.cache = PagedKVCache(model.cfg, num_blocks, dev, dtype)
+        self.cache = PagedKVCache(model.cfg, num_blocks, dev, dtype, kv_dtype=kv_dtype)
         if self.runner is None:
             self.runner = ModelRunner(model, self.cache, max_batched_tokens, max_model_len)
         else:
@@ -71,7 +78,7 @@ class LLMEngine:
         self.sampler = Sampler(model.cfg.vocab_size, dev, max_num_seqs)
         self.num_steps = 0
 
-    def _profile(self, model, T: int, reserve: int, utilization: float) -> dict:
+    def _profile(self, model, T: int, reserve: int, utilization: float, kv_dtype=None) -> dict:
         """Run the worst step the scheduler can issue on the scratch cache: one prefill filling the
         token budget next to 1-token requests (they take the decode kernels), then measure."""
         from qengine.cache.paged_kv_cache import SequenceBlocks, kv_budget
@@ -101,10 +108,10 @@ class LLMEngine:
         free, total = torch.cuda.mem_get_info(dev)
         in_use = total - free
         return kv_budget(model, total, in_use, weights, in_use - torch.cuda.memory_reserved(dev),
-                         activations, reserve, utilization)
+                         activations, reserve, utilization, kv_dtype)
 
     @staticmethod
-    def _measure_graph_memory(model, max_batched_tokens: int, max_num_seqs: int) -> int:
+    def _measure_graph_memory(model, max_batched_tokens: int, max_num_seqs: int, kv_dtype=None) -> int:
         """Device memory the decode CUDA graphs will take (their private memory pool, the
         driver's graph objects, FlashInfer's per-wrapper buffers): capture them all once on a
         2-block cache, read the driver's free memory before and after, throw them away. The KV
@@ -113,7 +120,7 @@ class LLMEngine:
         import gc
 
         dev = next(model.parameters()).device
-        tiny = PagedKVCache(model.cfg, 2, dev, model.model.embed_tokens.weight.dtype)
+        tiny = PagedKVCache(model.cfg, 2, dev, model.model.embed_tokens.weight.dtype, kv_dtype=kv_dtype)
         runner = ModelRunner(model, tiny, max_batched_tokens, cuda_graph=True)
         torch.cuda.synchronize(dev)
         torch.cuda.empty_cache()

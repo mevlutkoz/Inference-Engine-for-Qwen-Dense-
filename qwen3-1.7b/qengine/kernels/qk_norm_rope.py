@@ -17,6 +17,11 @@ Op order mirrors HF exactly (every torch bf16 op = fp32 math + one rounding):
     n   = bf16( w * bf16( x * rsqrt(mean(x^2) + eps) ) )       per head, fp32 statistics
     out = bf16( bf16(n * cos) + bf16(rotate_half(n) * sin) )   rotate_half([a|b]) = [-b|a]
 Only the order of the 128-term sum of squares can differ from torch.
+
+FP8 KV cache (phase 6): with an E4M3 cache the K/V copies are clamped to +-448 (E4M3's largest
+finite value; without the clamp a larger value would become NaN) and rounded to nearest even:
+the same bytes as torch's x.float().clamp(-448, 448).to(torch.float8_e4m3fn)
+(qengine.cache.paged_kv_cache.to_kv_dtype). Scale 1.0, measured to be enough in phase 6.
 """
 
 from __future__ import annotations
@@ -27,12 +32,23 @@ import triton.language as tl
 
 
 @triton.jit
+def _to_cache(x, KV_FP8: tl.constexpr):
+    """The value as stored in the KV cache: unchanged (bf16 cache) or saturated E4M3."""
+    # One return: Triton rejects branches returning different types; KV_FP8 is a compile-time
+    # constant, so only one of the two versions of this function is ever compiled.
+    if KV_FP8:
+        x = tl.clamp(x.to(tl.float32), -448.0, 448.0).to(tl.float8e4nv, fp_downcast_rounding="rtne")
+    return x
+
+
+@triton.jit
 def _qk_norm_rope_kernel(
     qkv_ptr, qw_ptr, kw_ptr, cos_ptr, sin_ptr,
     kc_ptr, vc_ptr, pos_ptr,  # KV cache slabs of this layer [max_len, Hkv, D] and positions [T]
     stride_tok, stride_cos, n_q_heads, n_kv_heads, eps, inv_dim,
     HEAD_DIM: tl.constexpr,
     WRITE_KV: tl.constexpr,  # also write the new K and V rows into the cache (sub-step 6)
+    KV_FP8: tl.constexpr = False,  # the cache is E4M3 (phase 6): saturate and round on store
 ):
     tok = tl.program_id(0)
     # 0..Hq-1 = q heads, Hq..Hq+Hkv-1 = k heads, then (WRITE_KV only) v heads.
@@ -50,8 +66,8 @@ def _qk_norm_rope_kernel(
         # one below) here replaces 2 separate copy kernels per layer.
         pos = tl.load(pos_ptr + tok)
         row = vc_ptr + (pos * n_kv_heads + (head - n_q_heads - n_kv_heads)) * HEAD_DIM
-        tl.store(row + offs, x1)
-        tl.store(row + HALF + offs, x2)
+        tl.store(row + offs, _to_cache(x1, KV_FP8))
+        tl.store(row + HALF + offs, _to_cache(x2, KV_FP8))
     else:
         # NeoX pairing: element j rotates with element j + 64, so the two halves are separate.
         dt = x1.dtype
@@ -82,8 +98,8 @@ def _qk_norm_rope_kernel(
             if head >= n_q_heads:  # K head: the rotated key also goes to its cache row
                 pos = tl.load(pos_ptr + tok)
                 row = kc_ptr + (pos * n_kv_heads + (head - n_q_heads)) * HEAD_DIM
-                tl.store(row + offs, o1)
-                tl.store(row + HALF + offs, o2)
+                tl.store(row + offs, _to_cache(o1, KV_FP8))
+                tl.store(row + HALF + offs, _to_cache(o2, KV_FP8))
 
 
 def qk_norm_rope_(
@@ -105,12 +121,12 @@ def qk_norm_rope_(
     write = k_cache is not None
     if write:
         for c in (k_cache, v_cache):
-            assert c.is_contiguous() and c.shape[1:] == (n_kv_heads, D) and c.dtype == qkv.dtype
+            assert c.is_contiguous() and c.shape[1:] == (n_kv_heads, D) and c.dtype in (qkv.dtype, torch.float8_e4m3fn)
         assert positions is not None and positions.shape == (T,) and positions.dtype == torch.int64
     _qk_norm_rope_kernel[(T, n_q_heads + n_kv_heads + (n_kv_heads if write else 0))](
         qkv, q_weight, k_weight, cos, sin,
         k_cache if write else qkv, v_cache if write else qkv, positions if write else qkv,
         qkv.stride(0), cos.stride(0), n_q_heads, n_kv_heads, eps, 1.0 / D,
-        HEAD_DIM=D, WRITE_KV=write, num_warps=1,  # 64 elements per half: one warp, 2 per thread
+        HEAD_DIM=D, WRITE_KV=write, KV_FP8=write and k_cache.dtype == torch.float8_e4m3fn, num_warps=1,  # 64 elements per half: one warp, 2 per thread
         enable_fp_fusion=False,  # keep every bf16 rounding HF has (see kernels/__init__.py)
     )

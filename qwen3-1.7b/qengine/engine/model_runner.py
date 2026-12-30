@@ -65,10 +65,14 @@ class BatchAttention:
                                       a.tokens, a.scale, out=out)
         nd = self.num_decode
         # Both kernels write into their own slice of one output tensor (no concatenation copy).
+        c = self.cache
+        # FP8 KV (phase 6): the kernels multiply the stored K/V by these factors (1.0 for now).
+        # A bf16 cache passes none, so its calls stay exactly what they were before phase 6.
+        sc = {"k_scale": c.k_scale, "v_scale": c.v_scale} if c.kv_dtype != c.dtype else {}
         if nd:
-            self.decode_wrapper.run(q[:nd], kv, out=out[:nd])
+            self.decode_wrapper.run(q[:nd], kv, out=out[:nd], **sc)
         if nd < q.shape[0]:
-            self.prefill_wrapper.run(q[nd:], kv, out=out[nd:])
+            self.prefill_wrapper.run(q[nd:], kv, out=out[nd:], **sc)
         return out
 
 
@@ -133,7 +137,9 @@ class ModelRunner:
         self.max_model_len = max_model_len or model.cfg.max_position_embeddings
         dev = cache.k.device
         self.device = dev
-        self.dtype = cache.k.dtype
+        # The model's activation dtype (queries, outputs, RoPE table): the cache's dtype field,
+        # NOT cache.k.dtype, which is E4M3 for an FP8 KV cache (phase 6).
+        self.dtype = cache.dtype
         # RoPE rows for every position a request may reach (Qwen3: 40960 x 128 x 2 tables, 20 MiB).
         model.model.rotary_emb.precompute(self.max_model_len, self.dtype)
         fi = _fi()
@@ -169,6 +175,9 @@ class ModelRunner:
         cache first). Only before graphs are captured: they bake in the cache's address."""
         if self.graphs:
             raise RuntimeError("decode graphs were captured for the old cache")
+        # (self.cache may be None here: the engine drops the scratch cache before profiling.)
+        if cache.dtype != self.dtype:
+            raise ValueError(f"the new cache's model dtype {cache.dtype} is not the runner's {self.dtype}")
         self.cache = cache
 
     # ---------------- CUDA graphs for decode-only steps (sub-step 5) ----------------
@@ -182,7 +191,7 @@ class ModelRunner:
             return
         Hq, Hkv, D = self._heads
         g.wrapper.plan(indptr, indices, last, Hq, Hkv, D, self.cache.block_size,
-                       q_data_type=self.dtype, sm_scale=self.scale)
+                       q_data_type=self.dtype, kv_data_type=self.cache.kv_dtype, sm_scale=self.scale)
 
     def _graph_model_step(self, g: _DecodeGraph) -> torch.Tensor:
         batch = BatchAttention(self.cache, g.inputs[2], g.B, g.wrapper, None, g.invariant)
@@ -304,7 +313,7 @@ class ModelRunner:
             indptr, indices, lastlen = page_table_arrays(
                 [r.seq.block_ids() for r in dec], [r.start + 1 for r in dec], bs)
             self.decode_wrapper.plan(indptr, indices, lastlen, Hq, Hkv, D, bs,
-                                     q_data_type=self.dtype, sm_scale=self.scale)
+                                     q_data_type=self.dtype, kv_data_type=self.cache.kv_dtype, sm_scale=self.scale)
         if pre:
             indptr, indices, lastlen = page_table_arrays(
                 [r.seq.block_ids() for r in pre], [r.start + len(r.tokens) for r in pre], bs)
@@ -312,7 +321,7 @@ class ModelRunner:
             # causal with q shorter than kv: FlashInfer aligns the mask bottom-right, so the
             # chunk's first token sees all cached positions before it (chunked prefill).
             self.prefill_wrapper.plan(qo, indptr, indices, lastlen, Hq, Hkv, D, bs, causal=True,
-                                      q_data_type=self.dtype, sm_scale=self.scale)
+                                      q_data_type=self.dtype, kv_data_type=self.cache.kv_dtype, sm_scale=self.scale)
         batch = BatchAttention(self.cache, slot_mapping, num_decode,
                                self.decode_wrapper if dec else None, self.prefill_wrapper if pre else None)
         logits = self.model(input_ids, positions, batch=batch, logits_indices=logits_idx)

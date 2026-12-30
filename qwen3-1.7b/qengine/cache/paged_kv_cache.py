@@ -43,13 +43,34 @@ def bytes_per_block(cfg: Qwen3Config, dtype: torch.dtype, block_size: int = BLOC
     return 2 * cfg.num_hidden_layers * block_size * cfg.num_key_value_heads * cfg.head_dim * itemsize
 
 
+FP8_KV_MAX = 448.0  # largest finite E4M3 value
+
+
+def to_kv_dtype(x: torch.Tensor, kv_dtype: torch.dtype) -> torch.Tensor:
+    """K/V as the cache stores them. E4M3 (phase 6): saturated to +-448 (an out-of-range value
+    would become NaN in a plain cast), round to nearest even, scale 1.0. The fused Triton
+    QK-Norm+RoPE kernel writes the same bytes (kernels/qk_norm_rope.py)."""
+    if kv_dtype == torch.float8_e4m3fn:
+        return x.float().clamp(-FP8_KV_MAX, FP8_KV_MAX).to(kv_dtype)
+    return x.to(kv_dtype)
+
+
 class PagedKVCache:
     def __init__(self, cfg: Qwen3Config, num_blocks: int, device: str | torch.device, dtype: torch.dtype,
-                 block_size: int = BLOCK_SIZE):
+                 block_size: int = BLOCK_SIZE, kv_dtype: torch.dtype | None = None):
+        """dtype: the model's activation dtype (queries, outputs). kv_dtype: what K/V are stored
+        as; None = dtype. torch.float8_e4m3fn (phase 6) halves the bytes per token."""
+        kv_dtype = kv_dtype or dtype
+        if kv_dtype not in (dtype, torch.float8_e4m3fn):
+            raise ValueError(f"unsupported KV cache dtype {kv_dtype} (model dtype {dtype})")
+        self.dtype, self.kv_dtype = dtype, kv_dtype
+        # Scale 1.0: measured in phase 6, Qwen3's post-norm K and V stay below 448 and their E4M3
+        # error is already at the format's floor; FlashInfer gets these factors at run().
+        self.k_scale = self.v_scale = 1.0
         shape = (cfg.num_hidden_layers, num_blocks, block_size, cfg.num_key_value_heads, cfg.head_dim)
         # zeros, not empty: a bug that reads an unwritten slot then attends to zeros, not garbage
-        self.k = torch.zeros(shape, device=device, dtype=dtype)
-        self.v = torch.zeros(shape, device=device, dtype=dtype)
+        self.k = torch.zeros(shape, device=device, dtype=kv_dtype)
+        self.v = torch.zeros(shape, device=device, dtype=kv_dtype)
         self.block_size = block_size
         self.num_q_heads = cfg.num_attention_heads
         self.num_kv_heads = cfg.num_key_value_heads
@@ -147,10 +168,12 @@ def profile_num_blocks(model, max_batched_tokens: int, gpu_memory_utilization: f
     return kv_budget(model, total, in_use, weights, non_torch, activations, reserve_bytes, gpu_memory_utilization)
 
 
-def kv_budget(model, total, in_use, weights, non_torch, activations, reserve, utilization) -> dict:
-    """KV budget = total x utilization - in use now - peak activations - reserve, in blocks."""
+def kv_budget(model, total, in_use, weights, non_torch, activations, reserve, utilization,
+              kv_dtype: torch.dtype | None = None) -> dict:
+    """KV budget = total x utilization - in use now - peak activations - reserve, in blocks.
+    kv_dtype: what the cache stores (None = the model dtype; E4M3 halves bytes per block)."""
     budget = int(total * utilization) - in_use - activations - reserve
-    per_block = bytes_per_block(model.cfg, model.model.embed_tokens.weight.dtype)
+    per_block = bytes_per_block(model.cfg, kv_dtype or model.model.embed_tokens.weight.dtype)
     return {"total": total, "in_use": in_use, "weights": weights, "activations": activations,
             "non_torch": non_torch, "reserve": reserve, "budget": budget, "bytes_per_block": per_block,
             "num_blocks": max(0, budget // per_block)}
