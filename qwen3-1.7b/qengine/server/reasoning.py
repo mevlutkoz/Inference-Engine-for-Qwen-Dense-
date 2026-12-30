@@ -39,6 +39,17 @@ THINK_START_ID, THINK_END_ID = 151667, 151668
 IM_START_ID = 151644
 
 
+def template_has_reasoning(chat_template: str) -> bool:
+    """Does this model think in <think> blocks? Its own chat template says so (phase 6).
+
+    Hybrid Qwen3 (0.6B / 1.7B) templates handle <think> and enable_thinking; the
+    Qwen3-*-Instruct-2507 template has neither: that model never thinks. With the parser on, the
+    tool / response-format grammar of a non-thinking model would force it to open a <think> block
+    it never closes (the reply could not end). vLLM leaves this choice to the user
+    (--reasoning-parser per model); "auto" reads it from the template instead."""
+    return THINK_START in chat_template
+
+
 def prompt_reasoning_state(prompt_ids: list[int]) -> str:
     """Where a chat prompt leaves the model: "closed" (an empty think block was pre-filled:
     no reasoning), "inside" (the prompt opened <think>: the output starts as reasoning) or

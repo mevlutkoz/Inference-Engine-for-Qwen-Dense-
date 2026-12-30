@@ -60,7 +60,10 @@ class Histogram:
         for edge, c in zip(self.buckets, self.counts):
             cum += c
             out.append(f'{n}_bucket{{le="{edge}"}} {cum}')
-        out += [f'{n}_bucket{{le="+Inf"}} {self.count}', f"{n}_sum {self.sum:.6f}", f"{n}_count {self.count}"]
+        # Full float precision (repr), like the official Prometheus client: a sum rounded to 1 µs
+        # made "TTFT + ITLs <= e2e" (equal in truth when the last token ends the request) fail
+        # by one rounding step once differences of two scrapes were taken (phase 6).
+        out += [f'{n}_bucket{{le="+Inf"}} {self.count}', f"{n}_sum {self.sum!r}", f"{n}_count {self.count}"]
         return out
 
 
