@@ -210,3 +210,43 @@ NVFP4 has no speed target here: we do not know yet how fast the CUTLASS FP4 kern
   - Kernel probe results: section 3.2.
   - A local JIT build of `gemm_sm120` ran the machine out of memory.
   - The prebuilt kernel cache was approved by the user and installed.
+- 2026-12-30, sub-step 5 (NVFP4), first part:
+  - **Static activation scales** (ModelOpt's recipe). Measured per Qwen3-4B decode step, CUDA graph: GEMMs alone 6.54 ms, static quantize + GEMM 6.74 ms, dynamic amax per call 8.14 ms (+21%).
+  - **No official NVFP4 checkpoint for our models**, so our own quantizer (`qengine/quant/nvfp4_export.py`, `scripts/quantize_nvfp4.py`) writes NVIDIA ModelOpt's format.
+    - Calibration: HF bf16 on the CPU, 32 x 512 WikiText-2 *train* tokens; evaluation uses the *test* split.
+    - Fused q/k/v and gate/up share weight_scale_2 and input_scale.
+    - Results: 1.7B 2.04 GB, 4B 2.82 GB.
+  - **The phase 3 test "alone == together" was replaced** (user approved, 2026-12-30).
+    - Measured: mm_fp4 rows are bit-identical for M = 1..2048.
+    - The engine differences start as 1-ulp noise in attention (1 vs many queries) and grow 15-20x through the NVFP4 layers: one block max re-rounds 16 codes.
+    - Path noise: one-shot vs token-by-token, teacher forced, 300 WikiText tokens. bf16 KL 1.4e-3; 1.7B NVFP4 KL 0.216.
+    - New tests: `test_nvfp4_linear_rows_do_not_depend_on_the_batch` (exact), and `test_nvfp4_engine_adds_no_more_noise_than_the_model_has_between_two_exact_orders` (KL(one-shot || engine) <= 2 x KL(one-shot || token-by-token)).
+  - **Quality of plain RTN NVFP4** (300 WikiText test tokens, teacher forced, vs bf16):
+
+    | Model | KL | top-1 |
+    |---|---|---|
+    | 1.7B NVFP4 | 0.331 | 0.777 |
+    | 4B NVFP4 | 0.158 | 0.893 |
+    | 4B FP8 (reference) | 0.012 | 0.943 |
+
+    - The exporter is not at fault: weight relative error 9.4-9.5%, the same as RTN on Gaussian data.
+    - Weights alone (W4A16) already give KL 0.18 on 1.7B.
+    - Layer 2's down_proj (calibrated amax 16,320) has 94.7% subnormal activation block scales, but restoring it to bf16 only lowers the KL from 0.331 to 0.305.
+    - Next, chosen by the user: a cheap per-block weight scale search (B), before GPTQ or rotations.
+- 2026-12-30, sub-step 5, scale search (user's choice B, cheap step first):
+  - `nvfp4.quantize_scale_search`: each 16-value weight block tries 17 scale multipliers (0.70 .. 1.10 x the RTN scale) and keeps the smallest squared error; "act" weights the error by the calibration mean of input^2 per column.
+  - Results on 4 x 512 WikiText-2 test tokens vs bf16, teacher forced:
+
+    | Model | KL | top-1 | PPL |
+    |---|---|---|---|
+    | 1.7B bf16 | - | - | 21.08 |
+    | 1.7B RTN | 0.262 | 0.796 | 25.36 |
+    | 1.7B mse | 0.248 | 0.798 | 25.47 |
+    | **1.7B act** | **0.192** | **0.817** | **23.27** |
+    | 4B bf16 (HF, CPU) | - | - | 13.15 |
+    | 4B FP8 | 0.0074 | 0.959 | 13.22 |
+    | 4B RTN | 0.113 | 0.868 | 14.62 |
+    | **4B act** | **0.097** | **0.876** | **14.07** |
+
+  - "act" is the default (`scripts/quantize_nvfp4.py --scale-search act`); `models/*-NVFP4` are act and `models/*-NVFP4-rtn` are kept for sub-step 6's table.
+  - No run-time cost: same format, same kernel.

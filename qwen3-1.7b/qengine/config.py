@@ -114,8 +114,11 @@ def _quant_method(qc: dict | None) -> str | None:
     if qc is None:
         return None
     method = qc.get("quant_method")
+    if method == "modelopt":
+        return _modelopt_method(qc)
     if method != "fp8":
-        raise UnsupportedConfigError(f"quantization_config.quant_method {method!r} is not supported (only 'fp8')")
+        raise UnsupportedConfigError(f"quantization_config.quant_method {method!r} is not supported "
+                                     "(only 'fp8' and 'modelopt' NVFP4)")
     want = {"fmt": "e4m3", "activation_scheme": "dynamic", "weight_block_size": [128, 128]}
     for key, value in want.items():
         if qc.get(key) != value:
@@ -128,6 +131,27 @@ def _quant_method(qc: dict | None) -> str | None:
         if not (name == "lm_head" or name.endswith("layernorm") or name.endswith("norm")):
             raise UnsupportedConfigError(f"FP8 checkpoint keeps {name!r} unquantized: not supported")
     return "fp8"
+
+
+def _modelopt_method(qc: dict) -> str:
+    """NVIDIA ModelOpt's NVFP4 format (our own quantizer writes it too, quant/nvfp4_export.py):
+    E2M1 weights, an E4M3 scale per 16 values along K, fp32 weight and STATIC input global
+    scales. Every other ModelOpt variant (FP8, W4A8 AWQ, another group size, an FP8 KV cache
+    with k_scale/v_scale tensors) would be wrong math or unknown tensors, so it is an error."""
+    algo = qc.get("quant_algo")
+    if algo != "NVFP4":
+        raise UnsupportedConfigError(f"ModelOpt quant_algo {algo!r} is not supported (only 'NVFP4')")
+    if qc.get("group_size") != 16:
+        raise UnsupportedConfigError(f"NVFP4 group_size={qc.get('group_size')!r} is not supported (only 16)")
+    if qc.get("kv_cache_quant_algo") is not None:
+        # The engine's FP8 KV cache uses scale 1.0 (--kv-cache-dtype fp8); calibrated per-layer
+        # KV scales from a checkpoint are not implemented.
+        raise UnsupportedConfigError(f"NVFP4 kv_cache_quant_algo={qc.get('kv_cache_quant_algo')!r} "
+                                     "is not supported (only none)")
+    for name in qc.get("exclude_modules") or []:
+        if name != "lm_head":
+            raise UnsupportedConfigError(f"NVFP4 checkpoint keeps {name!r} unquantized: not supported")
+    return "nvfp4"
 
 
 @dataclass(frozen=True)

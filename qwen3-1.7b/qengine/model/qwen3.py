@@ -338,6 +338,9 @@ class Qwen3ForCausalLM(nn.Module):
             # 128 output rows, so its pieces start at row // 128. (Fp8Linear refuses sizes that
             # are not multiples of 128, so the division is exact.)
             suffix = name.rsplit(".", 1)[1]
+            # NVFP4: weight (N x K/2) and weight_scale (N x K/16) have one row per output row
+            # (div 1); its scalars (weight_scale_2, input_scale) ignore the row: the loader
+            # loads the first piece and requires every other piece to be equal.
             div = 128 if suffix == "weight_scale_inv" else 1
             if ".qkv_proj." in name:
                 prefix = name.replace(f"qkv_proj.{suffix}", "")
@@ -407,6 +410,7 @@ def build_model(
     4. Strict load.
     FP8 checkpoints (config quant_method "fp8"): the decoder's nn.Linear modules become
     Fp8Linear between the dtype cast and step 2; the LM head and embedding stay bf16.
+    NVFP4 (ModelOpt) checkpoints: Nvfp4Linear the same way, plus finalize() after step 4.
     """
     cfg = Qwen3Config.from_model_dir(model_dir)
     with torch.device("meta"):
@@ -414,16 +418,23 @@ def build_model(
     if cfg.tie_word_embeddings:
         model.lm_head.weight = None  # no allocation for the shared matrix's second name
     model = model.to(dtype=dtype)
-    if cfg.quant_method == "fp8":
+    if cfg.quant_method is not None:
         # After the dtype cast (it would turn float8 into bf16), before any allocation.
         if engine is None or engine.batch_invariant:
-            raise ValueError("FP8 checkpoints run only in the engine path, without batch_invariant")
-        from qengine.quant.linear import swap_linears_to_fp8
-        swap_linears_to_fp8(model)
+            raise ValueError(f"{cfg.quant_method} checkpoints run only in the engine path, without batch_invariant")
+        if cfg.quant_method == "fp8":
+            from qengine.quant.linear import swap_linears_to_fp8
+            swap_linears_to_fp8(model)
+        else:
+            from qengine.quant.nvfp4_linear import swap_linears_to_nvfp4
+            swap_linears_to_nvfp4(model)
     model = model.to_empty(device=device)
     model.tie_weights()
     model.model.rotary_emb = RotaryEmbedding(cfg.head_dim, cfg.rope_theta).to(device)
     report = load_weights(model, model_dir, cfg.tie_word_embeddings)
+    if cfg.quant_method == "nvfp4":
+        from qengine.quant.nvfp4_linear import finalize_nvfp4
+        finalize_nvfp4(model)   # scales -> the GEMM's tiled layout, alpha and g_in, once
     if engine is not None and engine.batch_invariant:
         from qengine.model.layers.bi_linear import use_batch_invariant_gemms
         use_batch_invariant_gemms(model)

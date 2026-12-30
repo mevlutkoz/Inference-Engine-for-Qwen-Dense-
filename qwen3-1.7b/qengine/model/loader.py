@@ -115,14 +115,31 @@ def load_weights(model: nn.Module, model_dir: str | Path, tie_word_embeddings: b
         by_file.setdefault(files[name], []).append(name)
 
     num_bytes = 0
-    filled: dict[str, list[tuple[int, int]]] = {n: [] for n in params}  # row ranges written
+    filled: dict[str, list[tuple[int, int]]] = {n: [] for n, p in params.items() if p.dim() > 0}  # row ranges
+    scalars: dict[str, torch.Tensor] = {}  # 0-dim parameters: the value loaded (CPU)
     for path, names in by_file.items():
         with safe_open(path, framework="pt", device="cpu") as f:
             for name in names:
                 pname, row0 = mapping[name]
                 param = params[pname]
                 src = f.get_tensor(name)  # mmap-backed CPU tensor, file dtype
-                rows = src.shape[0] if src.dim() > 0 else 0
+                if src.dim() == 0 or param.dim() == 0:
+                    # A scalar (NVFP4's weight_scale_2 / input_scale, phase 6). The pieces of a
+                    # fused projection all map to the ONE scalar of the fused GEMM: the first
+                    # one sets it, every other must be equal (else one alpha cannot be right).
+                    if src.dim() != param.dim() or src.dtype != param.dtype:
+                        raise WeightLoadError(f"{name}: {src.dtype} {tuple(src.shape)} cannot go into "
+                                              f"{pname} {param.dtype} {tuple(param.shape)}")
+                    if pname in scalars:
+                        if not torch.equal(scalars[pname], src):
+                            raise WeightLoadError(f"{name} = {src.item()!r} differs from {scalars[pname].item()!r} "
+                                                  f"of another piece of the fused {pname}")
+                    else:
+                        param.copy_(src)
+                        scalars[pname] = src.clone()
+                    num_bytes += src.element_size()
+                    continue
+                rows = src.shape[0]
                 if tuple(src.shape[1:]) != tuple(param.shape[1:]) or row0 + rows > param.shape[0]:
                     raise WeightLoadError(
                         f"{name}: shape {tuple(src.shape)} at row {row0} does not fit "
@@ -155,6 +172,10 @@ def load_weights(model: nn.Module, model_dir: str | Path, tie_word_embeddings: b
             pos = b
         if pos != params[pname].shape[0]:
             raise WeightLoadError(f"{pname}: rows {pos}..{params[pname].shape[0]} not loaded")
+
+    missing = sorted(n for n, p in params.items() if p.dim() == 0 and n not in scalars)
+    if missing:
+        raise WeightLoadError(f"scalar parameters not loaded: {missing[:5]}")
 
     tied_checked = False
     if extra_tied:

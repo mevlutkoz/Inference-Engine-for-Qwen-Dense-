@@ -76,17 +76,73 @@ def quantize(x: torch.Tensor, g: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     # Same float operations, same order as the exact-math CUDA recipe:
     sf = vec_max * (g * (1.0 / E2M1_MAX))
     sf_fp8 = sf.clamp(max=E4M3_MAX).to(torch.float8_e4m3fn)
+    codes = _block_codes(blocks, vec_max, sf_fp8, g).reshape(m, k)
+    packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
+    return packed, sf_fp8.view(torch.uint8)
+
+
+def _block_codes(blocks: torch.Tensor, vec_max: torch.Tensor, sf_fp8: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+    """E2M1 codes of fp32 blocks (M, K/16, 16) for given E4M3 block scales (M, K/16)."""
     sf_f = sf_fp8.float()
     # 1 / (sf * (1 / g)); a block whose scale rounded to 0 gets FLT_MAX like the CUDA code
     # (its values then saturate to +-6 times a zero scale = 0 after dequantization).
     out_scale = torch.where(
         vec_max != 0,
-        torch.minimum(1.0 / (sf_f * (1.0 / g)), torch.tensor(torch.finfo(torch.float32).max, device=x.device)),
+        torch.minimum(1.0 / (sf_f * (1.0 / g)), torch.tensor(torch.finfo(torch.float32).max, device=blocks.device)),
         torch.zeros_like(sf_f),
     )
-    codes = _round_e2m1(blocks * out_scale[:, :, None]).reshape(m, k)
+    return _round_e2m1(blocks * out_scale[:, :, None])
+
+
+def _codes_to_values(codes: torch.Tensor) -> torch.Tensor:
+    grid = torch.tensor(E2M1_GRID, device=codes.device)
+    vals = grid[(codes & 0x7).long()]
+    return torch.where((codes & 0x8) != 0, -vals, vals)
+
+
+# Block-scale multipliers tried by the scale search: below 1 the block max is clipped a little
+# but the 15 other values get a finer grid; above 1 the grid is coarser but the max is not
+# clipped. 1.0 is RTN's choice, so the search can never be worse than RTN on its objective.
+SEARCH_RATIOS = tuple(round(0.70 + 0.025 * i, 3) for i in range(17))   # 0.70 .. 1.10
+
+
+def quantize_scale_search(x: torch.Tensor, g: torch.Tensor, ratios=SEARCH_RATIOS,
+                          weight: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Like quantize(), but each block's E4M3 scale is the candidate (RTN scale x ratio) with the
+    smallest squared error sum_j weight_j (dequant_j - x_j)^2 over the block's 16 values.
+
+    weight: optional per-column (K) importance, e.g. the calibration mean of input^2 (an error
+    on a column the activations rarely use matters less). None = plain MSE.
+    Same output format as quantize(): any E4M3 block scale is valid, the kernel only reads it.
+    """
+    m, k = x.shape
+    if k % BLOCK:
+        raise ValueError(f"K={k} is not a multiple of the NVFP4 block size {BLOCK}")
+    if 1.0 not in ratios:
+        raise ValueError("ratios must contain 1.0 (the RTN scale) so the search is never worse than RTN")
+    g = torch.as_tensor(g, dtype=torch.float32, device=x.device)
+    blocks = x.float().reshape(m, k // BLOCK, BLOCK)
+    vec_max = blocks.abs().amax(dim=2)
+    base = vec_max * (g * (1.0 / E2M1_MAX))
+    wcol = None if weight is None else weight.float().to(x.device).reshape(1, k // BLOCK, BLOCK)
+    best_err = best_sf = best_codes = None
+    for r in sorted(ratios, key=lambda r: r != 1.0):          # RTN first: ties keep the RTN choice
+        sf_fp8 = (base * r).clamp(max=E4M3_MAX).to(torch.float8_e4m3fn)
+        codes = _block_codes(blocks, vec_max, sf_fp8, g)
+        deq = _codes_to_values(codes) * (sf_fp8.float() / g)[:, :, None]
+        err = (deq - blocks) ** 2
+        err = (err if wcol is None else err * wcol).sum(dim=2)
+        if best_err is None:
+            best_err, best_sf, best_codes = err, sf_fp8, codes
+            continue
+        better = err < best_err                                  # strict: equal error keeps the earlier
+        best_err = torch.where(better, err, best_err)
+        best_sf = torch.where(better, sf_fp8.view(torch.uint8), best_sf.view(torch.uint8)).view(torch.float8_e4m3fn)
+        best_codes = torch.where(better[:, :, None], codes, best_codes)
+        del codes, deq, err
+    codes = best_codes.reshape(m, k)
     packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
-    return packed, sf_fp8.view(torch.uint8)
+    return packed, best_sf.view(torch.uint8)
 
 
 def dequantize(packed: torch.Tensor, sf: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
