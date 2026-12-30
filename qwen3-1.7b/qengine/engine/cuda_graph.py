@@ -38,6 +38,24 @@ import torch
 
 from qengine.cache.kv_cache import KVCache
 
+_CAPTURE_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def capture_stream(device=None) -> torch.cuda.Stream:
+    """The one stream every CUDA-graph warm-up and capture of this process runs on (per device).
+
+    Why one fixed stream: some FlashInfer GEMMs (the FP8 groupwise GEMM of phase 6) keep a
+    40 MiB scratch workspace PER CUDA STREAM, in a process-wide dict that is never freed. A fresh
+    torch.cuda.Stream() for every warm-up, plus the fresh capture stream torch.cuda.graph()
+    makes by default, left 9 x 40 MiB behind per capture round (tests/test_graph_memory.py).
+    vLLM and SGLang also capture all graphs on one dedicated stream. Sharing the workspace is
+    safe because our graphs replay one after another on one stream, never concurrently."""
+    index = torch.cuda.current_device() if device is None else torch.device(device).index
+    index = torch.cuda.current_device() if index is None else index
+    if index not in _CAPTURE_STREAMS:
+        _CAPTURE_STREAMS[index] = torch.cuda.Stream(device=index)
+    return _CAPTURE_STREAMS[index]
+
 
 class DecodeGraph:
     def __init__(self, model, kv_cache: KVCache):
@@ -70,7 +88,7 @@ class DecodeGraph:
         saved = (self.ids.clone(), self.pos.clone())
         # Warm up on a side stream (PyTorch's rule for capture): first-call work such as
         # cuBLAS handle creation or Triton autotuning must not happen inside the capture.
-        side = torch.cuda.Stream()
+        side = capture_stream(self.ids.device)  # the same stream as the capture below
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
             for _ in range(2):
@@ -81,7 +99,7 @@ class DecodeGraph:
         rope = self.model.model.rotary_emb
         self._table_ptrs = (rope.cos_table.data_ptr(), rope.sin_table.data_ptr())
         self.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph):
+        with torch.cuda.graph(self.graph, stream=side):
             # Tensors allocated in here come from the graph's private memory pool and keep
             # their addresses for every replay: no allocator calls when replaying.
             self.logits = self._step()

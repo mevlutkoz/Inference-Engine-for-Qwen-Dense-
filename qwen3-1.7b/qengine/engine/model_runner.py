@@ -26,6 +26,7 @@ import torch
 
 from qengine.kernels.bi_attention import bi_paged_attention, build_programs, tokens_per_program
 from qengine.cache.paged_kv_cache import PagedKVCache, SequenceBlocks, page_table_arrays
+from qengine.engine.cuda_graph import capture_stream
 from qengine.model.layers.attention import _fi
 
 WORKSPACE_BYTES = 128 << 20  # per wrapper; FlashInfer's recommended split-KV scratch size
@@ -196,14 +197,16 @@ class ModelRunner:
         self._plan_graph(g, [], [])  # all rows padding: a valid plan to warm up and capture with
         # Warm-up on a side stream (first-call work must not happen inside the capture). The
         # inputs are all zeros: K/V written to slot 0 of the null block, harmless.
-        side = torch.cuda.Stream()
+        # One fixed stream for every warm-up and capture (see capture_stream: per-stream
+        # FlashInfer workspaces would otherwise pile up, 40 MiB per new stream).
+        side = capture_stream(self.device)
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
             for _ in range(2):
                 self._graph_model_step(g)
         torch.cuda.current_stream().wait_stream(side)
         g.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g.graph, pool=self.graph_pool):
+        with torch.cuda.graph(g.graph, pool=self.graph_pool, stream=side):
             g.logits = self._graph_model_step(g)
         self.graphs[B] = g
 
