@@ -173,6 +173,21 @@ NVFP4 has no speed target here: we do not know yet how fast the CUTLASS FP4 kern
 
 ## 8. Change log
 
+- 2026-12-30, sub-step 2: **correctness criterion changed, approved by the user** ("SOTA ise
+  yap").
+  - The first criterion was fixed before measuring: KL(ref || ours) <= KL(ref || bf16) / 4. It failed on 2 of 3 prompts.
+  - The failure is not a bug. Dynamic FP8 amplifies 1-bit differences: one bf16 step of summation-order difference in layer 0 (1 of 12,288 outputs) flips a 128-group's scale later on (1 differing input element gave 360 differing outputs in layer 3).
+  - Two *correct* references, fp32 vs fp64 summation, differ by as much as ours does (26 tokens: KL 2.6e-2).
+  - New gate: a deterministic per-layer lockstep test. Every FP8 layer's real input in the real model is checked against the reference math on the checkpoint's unfused tensors, within the kernel bound.
+  - New end-to-end check: pooled KL(ref64 || ours) <= 2 x KL(ref64 || ref32). Top-1 agreement is reported, not gated.
+  - Measured: 224/224 layer calls within the bound; pooled ratio 0.97.
+  - This matches how vLLM and SGLang test quantized kernels (against reference math, per layer), with quality measured separately (sub-step 6).
+- 2026-12-30, sub-step 2: HF transformers' own FP8 path needs `accelerate` (not a dependency). The reference is HF's bf16 Qwen3 with plain-PyTorch FP8 linears (`tests/fp8_reference.py`).
+- 2026-12-30, sub-step 1:
+  - Qwen's FP8 recipe was identified as bf16 arithmetic (`scale = bf16(amax/448)`, `q = E4M3(bf16(w/scale))`). It reproduces the official file bit for bit.
+  - Scales are stored as bf16 in the checkpoint.
+  - `torch`'s `tensor / python_number` on the GPU multiplies by the reciprocal, so it is not correctly rounded. The references divide by a tensor.
+
 - 2026-12-30: plan approved as drafted, with the user's condition that all downloads stay in
   `models/`. The user asked why the 4B models are needed: the answer (the approved roadmap target,
   and the bf16 copy as NVFP4 source and quality reference) and the alternatives (4B-FP8 only, or

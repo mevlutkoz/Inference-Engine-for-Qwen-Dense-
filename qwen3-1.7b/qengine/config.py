@@ -30,6 +30,9 @@ class Qwen3Config:
     max_position_embeddings: int
     tie_word_embeddings: bool
     torch_dtype: str
+    # Weight format of the checkpoint (phase 6): None = plain bf16; "fp8" = Qwen's official FP8
+    # block-wise format (E4M3 weights + one scale per 128x128 block, dynamic 1x128 activations).
+    quant_method: str | None = None
 
     @property
     def q_size(self) -> int:
@@ -64,6 +67,7 @@ class Qwen3Config:
             max_position_embeddings=int(raw["max_position_embeddings"]),
             tie_word_embeddings=bool(raw["tie_word_embeddings"]),
             torch_dtype=str(raw.get("torch_dtype", raw.get("dtype", "bfloat16"))),
+            quant_method=_quant_method(raw.get("quantization_config")),
         )
         if cfg.num_attention_heads % cfg.num_key_value_heads != 0:
             raise UnsupportedConfigError(
@@ -98,6 +102,32 @@ def _check_supported(raw: dict) -> None:
         raise UnsupportedConfigError("sliding-window attention is not supported")
     if "head_dim" not in raw:
         raise UnsupportedConfigError("config.json must state head_dim explicitly")
+
+
+def _quant_method(qc: dict | None) -> str | None:
+    """Accept exactly the quantization format we implement; refuse every variation.
+
+    Qwen's FP8 checkpoints say: quant_method fp8, fmt e4m3, activation_scheme dynamic,
+    weight_block_size [128, 128]. A "static" activation scheme, another block size or an E5M2
+    format would load without error into the wrong math, so each one is an explicit error.
+    """
+    if qc is None:
+        return None
+    method = qc.get("quant_method")
+    if method != "fp8":
+        raise UnsupportedConfigError(f"quantization_config.quant_method {method!r} is not supported (only 'fp8')")
+    want = {"fmt": "e4m3", "activation_scheme": "dynamic", "weight_block_size": [128, 128]}
+    for key, value in want.items():
+        if qc.get(key) != value:
+            raise UnsupportedConfigError(f"FP8 quantization_config.{key}={qc.get(key)!r} is not supported "
+                                         f"(only {value!r})")
+    # modules_to_not_convert lists modules kept in bf16. We keep the LM head, the embedding and
+    # every norm in bf16 anyway; a *linear layer* inside the decoder left unquantized is a
+    # format we do not implement.
+    for name in qc.get("modules_to_not_convert") or []:
+        if not (name == "lm_head" or name.endswith("layernorm") or name.endswith("norm")):
+            raise UnsupportedConfigError(f"FP8 checkpoint keeps {name!r} unquantized: not supported")
+    return "fp8"
 
 
 @dataclass(frozen=True)

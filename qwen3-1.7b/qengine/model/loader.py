@@ -128,6 +128,11 @@ def load_weights(model: nn.Module, model_dir: str | Path, tie_word_embeddings: b
                         f"{name}: shape {tuple(src.shape)} at row {row0} does not fit "
                         f"{pname} {tuple(param.shape)}"
                     )
+                fp8 = (src.dtype == torch.float8_e4m3fn, param.dtype == torch.float8_e4m3fn)
+                if fp8[0] != fp8[1]:
+                    # A cast between FP8 and another dtype is a quantization (or dequantization)
+                    # without scales: it would load garbage that still "runs".
+                    raise WeightLoadError(f"{name}: file dtype {src.dtype} cannot go into {pname} ({param.dtype})")
                 dst = param[row0 : row0 + rows]  # a view: writes land in the parameter
                 if src.dtype == param.dtype:
                     # Direct host -> device copy into the parameter: no temporary GPU tensor.

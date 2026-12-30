@@ -332,15 +332,20 @@ class Qwen3ForCausalLM(nn.Module):
         cfg = self.cfg
         mapping = {}
         for name, _ in self.named_parameters():
+            # FP8 (phase 6): a fused projection also has a fused weight_scale_inv, one row per
+            # 128 output rows, so its pieces start at row // 128. (Fp8Linear refuses sizes that
+            # are not multiples of 128, so the division is exact.)
+            suffix = name.rsplit(".", 1)[1]
+            div = 128 if suffix == "weight_scale_inv" else 1
             if ".qkv_proj." in name:
-                prefix = name.replace("qkv_proj.weight", "")
-                mapping[prefix + "q_proj.weight"] = (name, 0)
-                mapping[prefix + "k_proj.weight"] = (name, cfg.q_size)
-                mapping[prefix + "v_proj.weight"] = (name, cfg.q_size + cfg.kv_size)
+                prefix = name.replace(f"qkv_proj.{suffix}", "")
+                mapping[f"{prefix}q_proj.{suffix}"] = (name, 0)
+                mapping[f"{prefix}k_proj.{suffix}"] = (name, cfg.q_size // div)
+                mapping[f"{prefix}v_proj.{suffix}"] = (name, (cfg.q_size + cfg.kv_size) // div)
             elif ".gate_up_proj." in name:
-                prefix = name.replace("gate_up_proj.weight", "")
-                mapping[prefix + "gate_proj.weight"] = (name, 0)
-                mapping[prefix + "up_proj.weight"] = (name, cfg.intermediate_size)
+                prefix = name.replace(f"gate_up_proj.{suffix}", "")
+                mapping[f"{prefix}gate_proj.{suffix}"] = (name, 0)
+                mapping[f"{prefix}up_proj.{suffix}"] = (name, cfg.intermediate_size // div)
             else:
                 mapping[name] = (name, 0)
         return mapping
@@ -398,13 +403,22 @@ def build_model(
        detached before to_empty and re-tied after it.
     3. Recompute non-checkpoint buffers (RoPE inv_freq, kept in fp32 like HF).
     4. Strict load.
+    FP8 checkpoints (config quant_method "fp8"): the decoder's nn.Linear modules become
+    Fp8Linear between the dtype cast and step 2; the LM head and embedding stay bf16.
     """
     cfg = Qwen3Config.from_model_dir(model_dir)
     with torch.device("meta"):
         model = Qwen3ForCausalLM(cfg, engine)
     if cfg.tie_word_embeddings:
         model.lm_head.weight = None  # no allocation for the shared matrix's second name
-    model = model.to(dtype=dtype).to_empty(device=device)
+    model = model.to(dtype=dtype)
+    if cfg.quant_method == "fp8":
+        # After the dtype cast (it would turn float8 into bf16), before any allocation.
+        if engine is None or engine.batch_invariant:
+            raise ValueError("FP8 checkpoints run only in the engine path, without batch_invariant")
+        from qengine.quant.linear import swap_linears_to_fp8
+        swap_linears_to_fp8(model)
+    model = model.to_empty(device=device)
     model.tie_weights()
     model.model.rotary_emb = RotaryEmbedding(cfg.head_dim, cfg.rope_theta).to(device)
     report = load_weights(model, model_dir, cfg.tie_word_embeddings)
