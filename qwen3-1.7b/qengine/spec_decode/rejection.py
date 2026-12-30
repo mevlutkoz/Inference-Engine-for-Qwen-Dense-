@@ -25,7 +25,7 @@ import torch
 
 
 def target_probs(logits: torch.Tensor, temperature: torch.Tensor, top_k: torch.Tensor,
-                 top_p: torch.Tensor, min_p: torch.Tensor) -> torch.Tensor:
+                 top_p: torch.Tensor, min_p: torch.Tensor, filters: bool = True) -> torch.Tensor:
     """fp32 probabilities [N, V] after the phase 4 pipeline order: temperature -> min-p -> top-k
     -> top-p (ties at a threshold are kept, HF semantics). Rows with temperature 0 are not
     meaningful here (the caller uses argmax for them); they get temperature 1.
@@ -33,6 +33,8 @@ def target_probs(logits: torch.Tensor, temperature: torch.Tensor, top_k: torch.T
     temperature/top_p/min_p: float [N]; top_k: int [N] (0 = off)."""
     x = logits.float() / torch.where(temperature > 0, temperature, 1.0)[:, None]
     p = torch.softmax(x, dim=-1)
+    if not filters:  # the caller knows no row has top-k / top-p / min-p: skip the sort
+        return p
     # min-p: drop tokens below min_p x the largest probability.
     pmax = p.amax(dim=-1, keepdim=True)
     x = torch.where(p < min_p[:, None] * pmax, float("-inf"), x)

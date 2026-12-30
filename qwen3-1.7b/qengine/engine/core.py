@@ -67,10 +67,11 @@ class EngineCore:
         """One engine step; an output for every request that got a token in it."""
         self.engine.step()
         outs = []
-        for r, t in self.engine.last_sampled:
+        # One output per request: one token, or several in a speculative step (phase 7).
+        for r, toks in self.engine.last_emitted:
             done = r.finish_reason is not None
             outs.append(EngineCoreOutput(
-                r.request_id, [t],
+                r.request_id, list(toks),
                 finish_reason=r.finish_reason if done else None,
                 stop_reason=r.stop_reason if done and isinstance(r.stop_reason, int) else None,
                 # The entry step() appended for this token (one per sampled token).

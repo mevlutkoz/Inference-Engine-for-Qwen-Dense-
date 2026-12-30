@@ -75,3 +75,12 @@ With per-token acceptance probability α and k guesses:
 ## 8. Change log
 
 - 2026-12-30: plan written; the user asked to proceed without an approval stop.
+- 2026-12-30, sub-steps 2-5:
+  - All proposals are greedy (one-hot q), as in vLLM's ngram and EAGLE paths. The rejection sampler stays exact for any deterministic proposer, and the draft needs no probabilities.
+  - Draft K/V uses the target's block ids. A second cache tensor is indexed by the same block tables: no second allocator, and the draft follows preemption and prefix caching for free.
+  - Catch-up: draft positions are processed lazily, as single-token rows of one graph replay. Long pile-ups (after a prefill) run eagerly, so EAGLE never holds more than ~32 hidden rows per request.
+  - EAGLE-3 taps: inputs of layers 2, 14 and 25 (vLLM default).
+    - Offline step-1 agreement on a chat answer: 41.2%. The (1, 13, 24) taps give 37.1%; (3, 15, 26) give 30.0%.
+    - The model card reports an accept length of about 2.2 at k=2, so the head is moderate; this is not a wiring error.
+  - Sampling features that need per-token state (penalties, min_tokens, logprobs, structured output) are refused in speculative mode.
+  - Bug found by the tests: a model reused by a second engine kept EAGLE's taps on. Every engine now resets them.

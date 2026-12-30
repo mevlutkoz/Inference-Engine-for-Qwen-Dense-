@@ -139,30 +139,41 @@ class Scheduler:
         finished = []
         for (req, n), tok in zip(out.scheduled, sampled):
             req.num_computed += n
-            if self.enable_prefix_caching:
-                # Blocks that are now completely filled become findable by later requests.
-                full = req.num_computed // req.seq.block_size
-                if full > req.num_registered:
-                    req.ensure_hashes(full)
-                    for i in range(req.num_registered, full):
-                        self.pool.cache_block(req.seq.blocks[i], req.block_hashes[i])
-                    req.num_registered = full
+            self.register_full_blocks(req)
             if req.num_computed < req.num_tokens:
                 continue  # a chunk in the middle of the (re)prefill: nothing sampled
-            req.token_ids.append(tok)
-            p = req.params
-            if tok in req.eos_token_ids and not p.ignore_eos:
-                req.finish_reason = "eos"
-            elif tok in p.stop_token_ids:
-                req.finish_reason, req.stop_reason = "stop", tok
-            elif len(req.output_ids) >= p.max_new_tokens:
-                req.finish_reason = "length"
-            elif req.num_tokens >= self.max_model_len:
-                req.finish_reason = "max_model_len"
-            if req.finish_reason is not None:
-                self.finish(req, req.finish_reason)
+            reason = self.append_token(req, tok)
+            if reason is not None:
+                self.finish(req, reason)
                 finished.append(req)
         return finished
+
+    def register_full_blocks(self, req: Request) -> None:
+        """Blocks that are now completely filled (positions < num_computed) become findable by
+        later requests (prefix caching)."""
+        if self.enable_prefix_caching:
+            full = req.num_computed // req.seq.block_size
+            if full > req.num_registered:
+                req.ensure_hashes(full)
+                for i in range(req.num_registered, full):
+                    self.pool.cache_block(req.seq.blocks[i], req.block_hashes[i])
+                req.num_registered = full
+
+    def append_token(self, req: Request, tok: int) -> str | None:
+        """Append one generated token; returns the finish reason it causes, or None. (Phase 7:
+        a speculative step appends several tokens and stops at the first reason.)"""
+        req.token_ids.append(tok)
+        p = req.params
+        if tok in req.eos_token_ids and not p.ignore_eos:
+            return "eos"
+        if tok in p.stop_token_ids:
+            req.stop_reason = tok
+            return "stop"
+        if len(req.output_ids) >= p.max_new_tokens:
+            return "length"
+        if req.num_tokens >= self.max_model_len:
+            return "max_model_len"
+        return None
 
     def finish(self, req: Request, reason: str) -> None:
         """End a running request now (also for a stop string found after update): its blocks

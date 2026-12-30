@@ -271,6 +271,23 @@ class Qwen3Model(nn.Module):
         self.layers = nn.ModuleList(Qwen3DecoderLayer(cfg, i, engine) for i in range(cfg.num_hidden_layers))
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, engine.norm_backend if engine else "torch")
         self.rotary_emb = RotaryEmbedding(cfg.head_dim, cfg.rope_theta)
+        # EAGLE-3 taps (phase 7): the residual stream at the INPUT of these layers is copied
+        # into aux_buf[:T] (side by side, [T, len(aux_layers) x hidden]) on every batch
+        # forward. A fixed buffer, so a captured CUDA graph writes to the same memory.
+        self.aux_layers: tuple[int, ...] = ()
+        self.aux_buf: torch.Tensor | None = None
+
+    def enable_aux(self, layers: tuple[int, ...], max_tokens: int) -> None:
+        if any(i < 1 or i >= len(self.layers) for i in layers):
+            raise ValueError(f"aux layers {layers} must be inside 1..{len(self.layers) - 1}")
+        w = self.embed_tokens.weight
+        self.aux_layers = tuple(layers)
+        self.aux_buf = torch.zeros(max_tokens, len(layers) * w.shape[1], dtype=w.dtype, device=w.device)
+
+    def disable_aux(self) -> None:
+        """Every engine sets the taps it needs: a model reused by a second engine must not keep
+        writing into a buffer sized for the first one."""
+        self.aux_layers, self.aux_buf = (), None
 
     def forward(
         self, input_ids: torch.Tensor, positions: torch.Tensor,
@@ -284,7 +301,13 @@ class Qwen3Model(nn.Module):
             cos = self.rotary_emb.cos_table.index_select(0, positions)
             sin = self.rotary_emb.sin_table.index_select(0, positions)
             residual = None
-            for layer in self.layers:
+            H = x.shape[1]
+            for i, layer in enumerate(self.layers):
+                if i in self.aux_layers:
+                    # Input of layer i = branch output + residual, before the fused add_norm
+                    # (which works in place) runs. The same bf16 add the kernel does.
+                    j = self.aux_layers.index(i)
+                    self.aux_buf[:x.shape[0], j * H:(j + 1) * H].copy_(x + residual)
                 x, residual = layer.forward_residual(x, residual, cos, sin, None, 0, batch=batch)
             x, _ = self.norm.add_forward(x, residual)
             return x

@@ -168,6 +168,9 @@ class ModelRunner:
             cuda_graph = model.engine is not None and model.engine.cuda_graph
         self.cuda_graph = cuda_graph
         self.graphs: dict[int, _DecodeGraph] = {}
+        # Where each request's first new token sits in the flat batch of the last forward(),
+        # in the caller's order (phase 7: EAGLE reads the target's hidden rows of a request).
+        self.last_offsets: list[int] = []
         self.graph_pool = torch.cuda.graph_pool_handle() if cuda_graph else None
 
     def set_cache(self, cache: PagedKVCache) -> None:
@@ -259,6 +262,7 @@ class ModelRunner:
                 for r in reqs:
                     if r.start + 1 > self.max_model_len:
                         raise ValueError(f"request reaches {r.start + 1} positions, max_model_len={self.max_model_len}")
+                self.last_offsets = list(range(len(reqs)))
                 return self._graph_forward(reqs, B)
         bs = self.cache.block_size
         # Decodes first (one new token), then prefills; sorted() is stable, so the original
@@ -266,9 +270,11 @@ class ModelRunner:
         order = sorted(range(len(reqs)), key=lambda i: len(reqs[i].tokens) != 1)
         num_decode = sum(1 for r in reqs if len(r.tokens) == 1)
         ids, pos, slots, last = [], [], [], []
+        offsets = [0] * len(reqs)
         for i in order:
             r = reqs[i]
             n = len(r.tokens)
+            offsets[i] = len(ids)
             if r.start + n > self.max_model_len:
                 raise ValueError(f"request reaches {r.start + n} positions, max_model_len={self.max_model_len}")
             ids += r.tokens
@@ -276,6 +282,7 @@ class ModelRunner:
             slots += r.seq.slot_mapping(r.start, r.start + n)  # raises if blocks are missing
             last.append(len(ids) - 1)
         T, R = len(ids), len(reqs)
+        self.last_offsets = offsets
         if all_logits:
             last, R = list(range(T)), T
         if T > self.max_batched_tokens:
