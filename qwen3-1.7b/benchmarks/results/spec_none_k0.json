@@ -1,0 +1,83 @@
+{
+ "method": "none",
+ "k": 0,
+ "new_tokens": 256,
+ "reps": 5,
+ "ac_power": "1",
+ "kv_tokens": 21984,
+ "tasks": {
+  "chat": {
+   "tok_s": 99.73217654537976,
+   "accept_len": 1.0,
+   "prompts": [
+    {
+     "tokens": 186,
+     "tok_s": 99.80428627598228,
+     "accept_len": 1.0,
+     "stats": {}
+    },
+    {
+     "tokens": 256,
+     "tok_s": 99.76864074748866,
+     "accept_len": 1.0,
+     "stats": {}
+    },
+    {
+     "tokens": 256,
+     "tok_s": 99.62360261266832,
+     "accept_len": 1.0,
+     "stats": {}
+    }
+   ]
+  },
+  "code": {
+   "tok_s": 99.22480762932734,
+   "accept_len": 1.0,
+   "prompts": [
+    {
+     "tokens": 256,
+     "tok_s": 99.27821691763295,
+     "accept_len": 1.0,
+     "stats": {}
+    },
+    {
+     "tokens": 256,
+     "tok_s": 99.23940765832955,
+     "accept_len": 1.0,
+     "stats": {}
+    },
+    {
+     "tokens": 256,
+     "tok_s": 99.15679831201952,
+     "accept_len": 1.0,
+     "stats": {}
+    }
+   ]
+  },
+  "summarize": {
+   "tok_s": 98.62913260036096,
+   "accept_len": 1.0,
+   "prompts": [
+    {
+     "tokens": 85,
+     "tok_s": 100.16080758058648,
+     "accept_len": 1.0,
+     "stats": {}
+    },
+    {
+     "tokens": 170,
+     "tok_s": 97.72786394134145,
+     "accept_len": 1.0,
+     "stats": {}
+    },
+    {
+     "tokens": 210,
+     "tok_s": 97.99872627915497,
+     "accept_len": 1.0,
+     "stats": {}
+    }
+   ]
+  }
+ },
+ "peak_gib": 5.931857585906982
+}

@@ -42,3 +42,8 @@ download Qwen/Qwen3-4B-Instruct-2507 cdbee75f17c01a7cc42f958dc650907174af0554 mo
 #   .venv/bin/python scripts/quantize_nvfp4.py models/Qwen3-1.7B models/Qwen3-1.7B-NVFP4
 #   .venv/bin/python scripts/quantize_nvfp4.py models/Qwen3-4B-Instruct-2507 models/Qwen3-4B-Instruct-2507-NVFP4
 #   (--scale-search none writes the plain RTN variant, models/*-NVFP4-rtn)
+
+# ---------------------------------------------------------------- phase 7 (speculative decoding)
+# EAGLE-3 head for Qwen3-1.7B (Tencent AngelSlim, 262 MB; .bin read with weights_only=True).
+# The draft-model method uses models/Qwen3-0.6B (above).
+download AngelSlim/Qwen3-1.7B_eagle3 94441b48acc5804677ae12259617c83323b543a9 models/Qwen3-1.7B_eagle3

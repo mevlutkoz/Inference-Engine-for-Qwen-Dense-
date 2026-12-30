@@ -745,3 +745,46 @@ The nsys kernel breakdown of 4B FP8 decode was recorded at the low clock, during
 - Attention: 0.38 ms.
 
 The shares are informative, but the absolute times are about 14% too high.
+
+## Phase 7: speculative decoding (2026-12-30)
+
+Settings:
+- Qwen3-1.7B bf16, batch size 1, greedy, non-thinking template, 256 new tokens.
+- 3 prompts per task; 1 warmup + 5 runs per prompt, median; AC power.
+- `benchmarks/spec_bench.py`, results in `benchmarks/results/spec_*.json`.
+
+Decode tok/s excludes the prefill. The cell format is tok/s (speedup vs none, tokens per target forward).
+
+| Method | k | chat | code edit | summarize | KV room |
+|---|---|---|---|---|---|
+| none | – | 99.7 (1.00×, 1.00) | 99.2 (1.00×, 1.00) | 98.6 (1.00×, 1.00) | 21,984 |
+| n-gram | 2 | 102.1 (1.02×, 1.04) | 130.3 (1.31×, 1.34) | 104.9 (1.06×, 1.08) | 21,008 |
+| n-gram | 4 | 102.3 (1.03×, 1.04) | 139.2 (1.40×, 1.43) | 106.4 (1.08×, 1.10) | 21,008 |
+| n-gram | 6 | 102.3 (1.03×, 1.04) | 143.4 (1.45×, 1.47) | 106.4 (1.08×, 1.10) | 21,008 |
+| EAGLE-3 | 2 | 131.1 (1.31×, 1.59) | 167.6 (1.69×, 2.05) | 137.0 (1.39×, 1.68) | 15,968 |
+| EAGLE-3 | 3 | 128.1 (1.28×, 1.67) | 175.6 (1.77×, 2.30) | 132.8 (1.35×, 1.75) | 15,968 |
+| EAGLE-3 | 4 | 119.9 (1.20×, 1.68) | 171.2 (1.73×, 2.41) | 124.8 (1.27×, 1.78) | 15,968 |
+| EAGLE-3 | 6 | 107.2 (1.08×, 1.70) | 156.6 (1.58×, 2.49) | 111.3 (1.13×, 1.79) | 15,968 |
+| draft 0.6B | 2 | 120.6 (1.21×, 2.20) | 139.3 (1.40×, 2.54) | 131.8 (1.34×, 2.43) | 4,320 |
+| draft 0.6B | 3 | 112.3 (1.13×, 2.48) | 142.2 (1.43×, 3.14) | 128.2 (1.30×, 2.88) | 4,320 |
+| draft 0.6B | 4 | 103.6 (1.04×, 2.70) | 138.9 (1.40×, 3.61) | 122.9 (1.25×, 3.27) | 4,320 |
+| draft 0.6B | 6 | 88.1 (0.88×, 2.98) | 129.4 (1.30×, 4.33) | 114.9 (1.16×, 3.97) | 4,320 |
+
+Peak memory: 5.92 GiB (n-gram) and 6.13 GiB (EAGLE-3 / draft), against 5.93 GiB for the baseline.
+
+**Compared with the roofline:**
+- The batch-size-1 ceiling of plain decoding is 107.6 tok/s (phase 0: 3.441 GB of weights at 370.2 GB/s).
+- The baseline here, 99.7 tok/s, is 92.7% of it.
+- EAGLE-3 reaches 131.1 tok/s on chat (1.22× the ceiling) and 175.6 tok/s on code edits (1.63×). One weight read now yields more than one token, so the ceiling no longer bounds speed.
+
+**Cost per draft step** (from time per pass = tokens per pass / tok/s):
+- EAGLE-3 ≈ 0.95 ms, mostly CPU launch work.
+- Draft model ≈ 3.9 ms.
+
+**Demo** (`scripts/demo_phase7.py`, code prompt, 300 tokens):
+- none: 98.8 tok/s;
+- n-gram k=4: 154.2 tok/s;
+- EAGLE-3 k=3: 197.6 tok/s;
+- draft k=2: 140.7 tok/s.
+
+The text is identical for all four.

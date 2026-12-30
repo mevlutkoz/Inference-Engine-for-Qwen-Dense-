@@ -1,0 +1,128 @@
+{
+ "method": "eagle3",
+ "k": 2,
+ "new_tokens": 256,
+ "reps": 5,
+ "ac_power": "1",
+ "kv_tokens": 15968,
+ "tasks": {
+  "chat": {
+   "tok_s": 131.06416663470083,
+   "accept_len": 1.5936035401790205,
+   "prompts": [
+    {
+     "tokens": 186,
+     "tok_s": 124.61818268682738,
+     "accept_len": 1.5163934426229508,
+     "stats": {
+      "steps": 122,
+      "drafted": 244,
+      "accepted": 63,
+      "emitted": 185
+     }
+    },
+    {
+     "tokens": 256,
+     "tok_s": 139.8254266495681,
+     "accept_len": 1.7,
+     "stats": {
+      "steps": 150,
+      "drafted": 298,
+      "accepted": 105,
+      "emitted": 255
+     }
+    },
+    {
+     "tokens": 256,
+     "tok_s": 128.74889056770698,
+     "accept_len": 1.5644171779141105,
+     "stats": {
+      "steps": 163,
+      "drafted": 323,
+      "accepted": 92,
+      "emitted": 255
+     }
+    }
+   ]
+  },
+  "code": {
+   "tok_s": 167.5596591962045,
+   "accept_len": 2.04566008517228,
+   "prompts": [
+    {
+     "tokens": 256,
+     "tok_s": 169.80396901540857,
+     "accept_len": 2.073170731707317,
+     "stats": {
+      "steps": 123,
+      "drafted": 244,
+      "accepted": 132,
+      "emitted": 255
+     }
+    },
+    {
+     "tokens": 256,
+     "tok_s": 165.82117203892943,
+     "accept_len": 2.0238095238095237,
+     "stats": {
+      "steps": 126,
+      "drafted": 250,
+      "accepted": 129,
+      "emitted": 255
+     }
+    },
+    {
+     "tokens": 256,
+     "tok_s": 167.05383653427555,
+     "accept_len": 2.04,
+     "stats": {
+      "steps": 125,
+      "drafted": 248,
+      "accepted": 130,
+      "emitted": 255
+     }
+    }
+   ]
+  },
+  "summarize": {
+   "tok_s": 136.9679139196985,
+   "accept_len": 1.6830644713980971,
+   "prompts": [
+    {
+     "tokens": 84,
+     "tok_s": 120.02275035635873,
+     "accept_len": 1.456140350877193,
+     "stats": {
+      "steps": 57,
+      "drafted": 114,
+      "accepted": 26,
+      "emitted": 83
+     }
+    },
+    {
+     "tokens": 170,
+     "tok_s": 144.99994841756933,
+     "accept_len": 1.797872340425532,
+     "stats": {
+      "steps": 94,
+      "drafted": 188,
+      "accepted": 75,
+      "emitted": 169
+     }
+    },
+    {
+     "tokens": 149,
+     "tok_s": 145.88104298516743,
+     "accept_len": 1.7951807228915662,
+     "stats": {
+      "steps": 83,
+      "drafted": 164,
+      "accepted": 66,
+      "emitted": 149
+     }
+    }
+   ]
+  }
+ },
+ "peak_gib": 6.126862525939941
+}
